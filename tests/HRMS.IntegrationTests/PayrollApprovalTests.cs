@@ -1,0 +1,150 @@
+using Dapper;
+using HRMS.Api.Features.Authentication;
+using HRMS.Api.Features.Leave;
+using HRMS.Api.Features.Payroll;
+using HRMS.Api.Features.People;
+using HRMS.Api.Features.Scheduling;
+using HRMS.Infrastructure.Authentication;
+using HRMS.Infrastructure.Database;
+using HRMS.Infrastructure.LeaveNotifications;
+using Microsoft.Data.SqlClient;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Options;
+
+namespace HRMS.IntegrationTests;
+
+/// <summary>Payroll approval rules against the dedicated test database: no self-approval, draft-only edits and period locking.</summary>
+public sealed class PayrollApprovalTests
+{
+    // Chaitra 2082 is in the past, so no day counts as future. FY 2082/83.
+    private const int Year = 2082, Month = 12;
+
+    [SqlServerFact]
+    [Trait("Category", "SqlServer")]
+    public async Task SubmitterCannotApproveAndAnotherApproverCan()
+    {
+        var f = await Fixture.CreateAsync();
+        var run = await f.Payroll.CreateRunAsync(f.Hr, new(Year, Month), default);
+        Assert.Single(run.Lines);
+        Assert.Equal(40_000m, run.Lines[0].EarnedBasic);
+        Assert.Contains(run.Run.Warnings, warning => warning.Contains("No income tax slabs", StringComparison.Ordinal));
+        run = await f.Payroll.TransitionAsync(f.Hr, run.Run.Id, "Submit", new(run.Run.Version), default);
+        var self = await Assert.ThrowsAsync<PeopleFailure>(() => f.Payroll.TransitionAsync(f.Hr, run.Run.Id, "Approve", new(run.Run.Version), default));
+        Assert.Equal(403, self.Status);
+        var approved = await f.Payroll.TransitionAsync(f.Admin, run.Run.Id, "Approve", new(run.Run.Version), default);
+        Assert.Equal("Approved", approved.Run.Status);
+        Assert.Equal(f.Admin.Id, approved.Run.ApprovedByUserId);
+    }
+
+    [SqlServerFact]
+    [Trait("Category", "SqlServer")]
+    public async Task OnlyDraftsCanBeRecalculatedAndRejectionReturnsToDraft()
+    {
+        var f = await Fixture.CreateAsync();
+        var run = await f.Payroll.CreateRunAsync(f.Hr, new(Year, Month), default);
+        run = await f.Payroll.SetFestivalAsync(f.Hr, run.Run.Id, f.Employee, new(run.Run.Version, true, null), default);
+        Assert.Equal(40_000m, run.Lines[0].Festival);
+        Assert.Equal(80_000m, run.Lines[0].Gross);
+        run = await f.Payroll.TransitionAsync(f.Hr, run.Run.Id, "Submit", new(run.Run.Version), default);
+        var recalc = await Assert.ThrowsAsync<PeopleFailure>(() => f.Payroll.RecalculateAsync(f.Hr, run.Run.Id, new(run.Run.Version), default));
+        Assert.Equal(409, recalc.Status);
+        await Assert.ThrowsAsync<PeopleFailure>(() => f.Payroll.TransitionAsync(f.Admin, run.Run.Id, "Reject", new(run.Run.Version), default)); // remarks required
+        run = await f.Payroll.TransitionAsync(f.Admin, run.Run.Id, "Reject", new(run.Run.Version, "Check overtime"), default);
+        Assert.Equal("Draft", run.Run.Status);
+        run = await f.Payroll.RecalculateAsync(f.Hr, run.Run.Id, new(run.Run.Version), default);
+        Assert.True(run.Lines[0].IncludeFestival);
+    }
+
+    [SqlServerFact]
+    [Trait("Category", "SqlServer")]
+    public async Task ApprovedPayrollLocksLeaveApprovalAndEmployeeSeesPayslip()
+    {
+        var f = await Fixture.CreateAsync();
+        var run = await f.Payroll.CreateRunAsync(f.Hr, new(Year, Month), default);
+        run = await f.Payroll.TransitionAsync(f.Hr, run.Run.Id, "Submit", new(run.Run.Version), default);
+        Assert.Empty(await f.Payroll.MyPayslipsAsync(f.Staff, default));
+        run = await f.Payroll.TransitionAsync(f.Admin, run.Run.Id, "Approve", new(run.Run.Version), default);
+
+        var request = await f.PendingLeaveAsync(DateTime.Parse(run.Run.FromDate, System.Globalization.CultureInfo.InvariantCulture));
+        var locked = await Assert.ThrowsAsync<PeopleFailure>(() => f.Leave.DecideAsync(f.Admin, request.Id, "Approve", new(request.Version), default));
+        Assert.Equal("payroll_period_locked", locked.Code);
+
+        var slips = await f.Payroll.MyPayslipsAsync(f.Staff, default);
+        var slip = Assert.Single(slips);
+        var detail = await f.Payroll.PayslipAsync(f.Staff, slip.LineId, default);
+        Assert.Equal(40_000m, detail.Line.Net);
+        await Assert.ThrowsAsync<PeopleFailure>(() => f.Payroll.PayslipAsync(f.Outsider, slip.LineId, default));
+    }
+
+    private sealed class Fixture
+    {
+        private readonly string connection;
+        private readonly Guid org = Guid.NewGuid();
+        public Guid Employee { get; } = Guid.NewGuid();
+        public MeResponse Hr { get; }
+        public MeResponse Admin { get; }
+        public MeResponse Staff { get; }
+        public MeResponse Outsider { get; }
+        public PayrollService Payroll { get; }
+        public SimpleLeaveService Leave { get; }
+
+        private Fixture(string connection)
+        {
+            this.connection = connection;
+            var session = new SessionInfo(Guid.NewGuid(), DateTime.UtcNow, DateTime.UtcNow.AddHours(1), "Otp");
+            string[] all = ["salary.manage", "payroll.approve", "leave.read.all", "leave.request.manage", "leave.request.approve"];
+            Hr = new(Guid.NewGuid(), null, "HR", "hr@example.invalid", [], all, session);
+            Admin = new(Guid.NewGuid(), null, "Admin", "admin@example.invalid", [], all, session);
+            Staff = new(Guid.NewGuid(), Employee, "Staff", "staff@example.invalid", [], ["salary.read.own", "leave.request.create", "leave.read.own"], session);
+            Outsider = new(Guid.NewGuid(), Guid.NewGuid(), "Other", "other@example.invalid", [], ["salary.read.own"], session);
+            var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?> { ["ConnectionStrings:Hrms"] = connection }).Build();
+            var connections = new SqlConnectionFactory(config);
+            var options = Options.Create(new AuthOptions { OrganizationId = org });
+            var scheduling = new SchedulingService(connections, options, TimeProvider.System);
+            Payroll = new(connections, options, TimeProvider.System, scheduling);
+            Leave = new(connections, options, TimeProvider.System, scheduling, new LeaveNotificationOutbox(TimeProvider.System));
+        }
+
+        public static async Task<Fixture> CreateAsync()
+        {
+            var value = Environment.GetEnvironmentVariable("HRMS_TEST_CONNECTION_STRING")!;
+            if (new SqlConnectionStringBuilder(value).InitialCatalog != "SparklingGlamHrms_Tests") throw new InvalidOperationException("Dedicated SQL test database required.");
+            Assert.True(HRMS.DbMigrator.MigrationRunner.Build(value).PerformUpgrade().Successful, "Test database migration failed; diagnostics withheld.");
+            var f = new Fixture(value);
+            await f.ExecuteAsync("""
+                INSERT org.Organizations(Id,Code,Name,TimeZoneId,Currency,Status) VALUES(@Org,CONVERT(varchar(36),@Org),'Payroll test','Asia/Kathmandu','NPR','Active');
+                INSERT auth.Users(Id,OrganizationId,Email,NormalizedEmail,DisplayName,AccountKind,Status,IsEmploymentEligible) VALUES
+                 (@Hr,@Org,CONCAT('hr-',@Org,'@example.invalid'),UPPER(CONCAT('hr-',@Org,'@example.invalid')),'HR','Administrator','Active',1),
+                 (@Admin,@Org,CONCAT('admin-',@Org,'@example.invalid'),UPPER(CONCAT('admin-',@Org,'@example.invalid')),'Admin','Administrator','Active',1),
+                 (@Staff,@Org,CONCAT('staff-',@Org,'@example.invalid'),UPPER(CONCAT('staff-',@Org,'@example.invalid')),'Staff','Employee','Active',1);
+                INSERT people.Employees(Id,OrganizationId,UserId,EmployeeCode,FirstName,LastName,WorkEmail,JoiningDate,Status)
+                VALUES(@Employee,@Org,@Staff,'PAY-1','Pay','Test',CONCAT('staff-',@Org,'@example.invalid'),'2000-01-01','Active');
+                UPDATE auth.Users SET EmployeeId=@Employee WHERE OrganizationId=@Org AND Id=@Staff;
+                INSERT payroll.FiscalYearSettings(OrganizationId,FiscalYear,SsfEmployeeRate,SsfEmployerRate,SsfExemptsFirstSlab) VALUES(@Org,2082,0.11,0.20,1);
+                INSERT payroll.SalaryStructures(Id,OrganizationId,EmployeeId,EffectiveFrom,BasicMonthly,SsfEnrolled,CitMonthly,TaxStatus,CreatedByUserId)
+                VALUES(NEWID(),@Org,@Employee,'2020-01-01',40000,0,0,'Single',@Hr);
+                """);
+            return f;
+        }
+
+        public async Task<(Guid Id, string Version)> PendingLeaveAsync(DateTime date)
+        {
+            var id = Guid.NewGuid();
+            await ExecuteAsync("""
+                INSERT [leave].SimpleRequests(Id,OrganizationId,EmployeeId,StartDate,EndDate,DayPart,RequestedDays,Reason,Status,WarningsJson,IdempotencyKey,PayloadHash)
+                VALUES(@Id,@Org,@Employee,@Date,@Date,'Full',1,'Test','Pending','[]',NEWID(),REPLICATE('a',64));
+                """, new { Id = id, Date = date });
+            await using var c = new SqlConnection(connection);
+            var version = await c.ExecuteScalarAsync<byte[]>("SELECT Version FROM [leave].SimpleRequests WHERE Id=@Id;", new { Id = id });
+            return (id, Convert.ToBase64String(version!));
+        }
+
+        private async Task ExecuteAsync(string sql, object? extra = null)
+        {
+            await using var c = new SqlConnection(connection);
+            var args = new DynamicParameters(extra);
+            args.Add("Org", org); args.Add("Employee", Employee); args.Add("Hr", Hr.Id); args.Add("Admin", Admin.Id); args.Add("Staff", Staff.Id);
+            await c.ExecuteAsync(sql, args);
+        }
+    }
+}

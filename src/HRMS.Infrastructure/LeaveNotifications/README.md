@@ -1,0 +1,13 @@
+# Leave email delivery
+
+Simple leave transitions enqueue `notify.SimpleLeaveEmailOutbox` in the same transaction as the request/history change. A stable transition event plus recipient identifies one outbox row. The queue stores user/request IDs, never an email address, reason, leave dates, evidence or SMTP credentials.
+
+Delivery resolves the current mailbox and rechecks organization/account/employment status. An employee needs own-read or own-request permission. A reviewer needs approval permission plus organization read/manage scope, or team-read scope with a current reporting-manager assignment. Reviewers cannot be the requesting employee. Reporting dates use the current organization-local date. Reviewer messages for requests already decided, stale team relationships, removed permissions or inactive accounts are suppressed; no dedicated approver assignment is required.
+
+The worker's single `EmailDeliveryWorker` loop sends sign-in codes first and one leave email only when no code is waiting, so leave mail never delays a login. SMTP uses the existing public settings and shared User Secrets, with required TLS outside explicit development loopback capture. Public links come from `LeaveNotifications:PublicAppUrl`; production requires HTTPS. Messages contain a generic sign-in link, never approval action tokens or private request details. Current access is checked by the app.
+
+An atomic SQL claim increments attempts and grants a 60-second lease with a new random owner per claim. SMTP has a 10-second timeout. Acknowledgement matches the claim token, so an abandoned worker cannot overwrite a reclaimed delivery. Abandoned claims are recovered after expiry. Up to eight attempts use exponential backoff capped at one hour; terminal failures remain visible in the durable queue. No SMTP exception, recipient, query parameter or credential is logged.
+
+This is **at-least-once**, not exactly-once SMTP: a crash after provider acceptance but before acknowledgement can cause a duplicate. A stable delivery Message-ID helps identify retries but cannot guarantee provider deduplication. A sent email may describe an older transition; the linked application always shows the current state. A leave-side failure pauses leave mail for 10 seconds without pausing code delivery. Provider/account-level SMTP limits are still shared and must be monitored operationally.
+
+MailKit transport behavior was checked against the [official ConnectAsync documentation](https://mimekit.net/docs/html/M_MailKit_Net_Smtp_SmtpClient_ConnectAsync_2.htm); explicit `StartTls` fails when the server lacks STARTTLS. No new dependency was introduced.
