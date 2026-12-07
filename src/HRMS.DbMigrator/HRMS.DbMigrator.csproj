@@ -1,0 +1,8 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><OutputType>Exe</OutputType></PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../HRMS.Infrastructure/HRMS.Infrastructure.csproj" />
+    <PackageReference Include="dbup-sqlserver" />
+    <EmbeddedResource Include="Scripts/*.sql" />
+  </ItemGroup>
+</Project>

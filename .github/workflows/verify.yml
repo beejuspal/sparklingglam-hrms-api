@@ -1,0 +1,26 @@
+name: Verify backend foundation
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  build-and-test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: global.json
+      - run: dotnet restore HRMS.slnx --locked-mode
+      - run: dotnet build HRMS.slnx --no-restore --configuration Release
+      - run: dotnet test HRMS.slnx --no-build --configuration Release --logger trx
+      - run: dotnet format HRMS.slnx --verify-no-changes --no-restore
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: backend-test-results
+          path: '**/TestResults/*.trx'
+  # Dedicated SQL Server integration verification is a separate manually configured
+  # environment. A skipped SQL test in this job is not a successful migration test.

@@ -1,0 +1,14 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/HRMS.Api/HRMS.Api.csproj" />
+    <Project Path="src/HRMS.DbMigrator/HRMS.DbMigrator.csproj" />
+    <Project Path="src/HRMS.Infrastructure/HRMS.Infrastructure.csproj" />
+    <Project Path="src/HRMS.Setup/HRMS.Setup.csproj" />
+    <Project Path="src/HRMS.Worker/HRMS.Worker.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/HRMS.ArchitectureTests/HRMS.ArchitectureTests.csproj" />
+    <Project Path="tests/HRMS.IntegrationTests/HRMS.IntegrationTests.csproj" />
+    <Project Path="tests/HRMS.UnitTests/HRMS.UnitTests.csproj" />
+  </Folder>
+</Solution>

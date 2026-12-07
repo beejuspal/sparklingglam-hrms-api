@@ -1,0 +1,9 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+  <PropertyGroup><UserSecretsId>c2245306-f0c8-473f-9757-59fb8bed55a7</UserSecretsId></PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../HRMS.Infrastructure/HRMS.Infrastructure.csproj" />
+    <PackageReference Include="Microsoft.AspNetCore.OpenApi" />
+    <PackageReference Include="Microsoft.AspNetCore.Authentication.JwtBearer" />
+    <PackageReference Include="Serilog.AspNetCore" />
+  </ItemGroup>
+</Project>

@@ -1,0 +1,4 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><OutputType>Exe</OutputType></PropertyGroup>
+  <ItemGroup><ProjectReference Include="../HRMS.Infrastructure/HRMS.Infrastructure.csproj" /></ItemGroup>
+</Project>
