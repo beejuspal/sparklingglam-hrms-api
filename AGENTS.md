@@ -9,7 +9,7 @@ Current rules only. Past scope decisions are in `docs/history.md`; `CLAUDE.md` h
 - Prohibited: EF/EF Core, MediatR, CQRS infrastructure, generic repositories, microservices, password flows, public registration, hardcoded secrets or tax/SSF rates, `SELECT *`, `NOLOCK`.
 
 ## Current features
-Passwordless email OTP auth; people/org; attendance with office-hour gating and approved early checkout; corrections; shifts, workweeks, holidays, BS calendar; leave requests with types (Casual, Sick, Bereavement), yearly entitlement per BS fiscal year and balances; salary structures; monthly payroll runs (Draft → Submitted → Approved/Rejected) with SSF opt-in, optional CIT, optional festival allowance and slab-based TDS; payslips.
+Passwordless email OTP auth; people/org; attendance with office-hour gating and approved early checkout; corrections; shifts, workweeks, holidays, BS calendar; leave requests with types (Casual, Sick, Bereavement), one shared yearly leave pool per BS fiscal year (default 12 days, HR-editable) with used-by-type breakdown; salary structures; monthly payroll runs (Draft → Submitted → Approved/Rejected) with SSF opt-in, optional CIT, optional festival allowance and slab-based TDS; payslips.
 
 ## Rules
 - Scope every query by the server-configured `OrganizationId`. Employee identity and clock come from the server.

@@ -16,7 +16,10 @@ public sealed record LeaveEvidenceInput(string FileName, string ContentType, str
 public sealed record LeaveEvidenceItem(Guid Id, string FileName, string ContentType, int SizeBytes);
 public sealed record LeaveDeliveryItem(Guid Id, string Status, int AttemptCount, string? SafeFailureCode, DateTime? SentAtUtc);
 public sealed record ApprovedLeaveDay(string Date, string DayPart, decimal Units, string LeaveTypeName, bool? IsPaid, Guid RequestId);
-public sealed record LeaveTypeItem(Guid Id, string Code, string Name, decimal YearlyDays, string ExceedPolicy, bool IsActive, string Version);
-public sealed record LeaveTypeUpdate(decimal YearlyDays, string Version);
-/// <summary>Units are working days. Remaining = Entitlement - Used (approved); Pending is shown separately.</summary>
-public sealed record LeaveBalanceItem(Guid LeaveTypeId, string Code, string Name, int FiscalYear, string FiscalYearLabel, decimal Entitlement, decimal Used, decimal Pending, decimal Remaining, string ExceedPolicy);
+public sealed record LeaveTypeItem(Guid Id, string Code, string Name, string ExceedPolicy, bool IsActive);
+/// <summary>One yearly allowance in working days per BS fiscal year, shared by all leave types.</summary>
+public sealed record LeaveAllowance(decimal YearlyDays, string Version);
+public sealed record LeaveAllowanceUpdate(decimal YearlyDays, string Version);
+public sealed record LeaveTypeUsage(Guid? LeaveTypeId, string Name, decimal Used, decimal Pending);
+/// <summary>Shared pool for one fiscal year. Units are working days. Remaining = Entitlement - Used (approved, any type); Pending is shown separately.</summary>
+public sealed record LeaveBalanceItem(int FiscalYear, string FiscalYearLabel, decimal Entitlement, decimal Used, decimal Pending, decimal Remaining, LeaveTypeUsage[] ByType);

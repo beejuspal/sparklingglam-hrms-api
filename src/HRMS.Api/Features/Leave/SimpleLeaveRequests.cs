@@ -29,7 +29,7 @@ public sealed partial class SimpleLeaveService
             await tx.CommitAsync(ct); return replay.Item();
         }
         var resolved = await ResolveQuoteAsync(c, tx, me, new(input.StartDate, input.EndDate, input.DayPart, input.LeaveTypeId), ct);
-        if (resolved.Quote.ExceedsBalance && resolved.BlockWhenExceeded) throw new PeopleFailure("leave_balance_exceeded", 409, "This request is more than the remaining leave balance for this leave type.");
+        if (resolved.Quote.ExceedsBalance && resolved.BlockWhenExceeded) throw new PeopleFailure("leave_balance_exceeded", 409, "This request is more than the remaining yearly leave balance.");
         if (input.AttachmentId.HasValue && await c.ExecuteScalarAsync<int>(Cmd("SELECT COUNT(*) FROM [leave].EvidenceFiles WHERE OrganizationId=@Org AND Id=@Attachment AND OwnerEmployeeId=@Employee AND CreatedByUserId=@User;", new { Org, Attachment = input.AttachmentId, Employee = employee, User = me.Id }, tx, ct)) != 1) throw PeopleFailure.Missing();
         foreach (var day in resolved.Quote.Days)
             if (await c.ExecuteScalarAsync<int>(Cmd("SELECT COUNT(*) FROM [leave].SimpleRequestDays WHERE OrganizationId=@Org AND EmployeeId=@Employee AND BusinessDate=@Date AND IsBlocking=1 AND (DayPart='Full' OR @Part='Full' OR DayPart=@Part);", new { Org, Employee = employee, Date = Date(day.Date), Part = day.DayPart }, tx, ct)) > 0)

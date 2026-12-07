@@ -21,7 +21,8 @@ public static class LeaveEndpoints
         group.MapGet("/me/approved-days", async (string from, string to, HttpContext c, SimpleLeaveService s, CancellationToken ct) => Results.Ok(new { Items = await s.ApprovedDaysAsync(Me(c), Employee(c), from, to, ct) }));
         group.MapGet("/employees/{id:guid}/approved-days", async (Guid id, string from, string to, HttpContext c, SimpleLeaveService s, CancellationToken ct) => Results.Ok(new { Items = await s.ApprovedDaysAsync(Me(c), id, from, to, ct) }));
         group.MapGet("/types", async (HttpContext c, SimpleLeaveService s, CancellationToken ct) => Results.Ok(new { Items = await s.TypesAsync(Me(c), ct) }));
-        group.MapPost("/types/{id:guid}", async (Guid id, LeaveTypeUpdate input, HttpContext c, SimpleLeaveService s, CancellationToken ct) => Results.Ok(await s.UpdateTypeAsync(Me(c), id, input, ct)));
+        group.MapGet("/allowance", async (SimpleLeaveService s, CancellationToken ct) => Results.Ok(await s.AllowanceAsync(ct)));
+        group.MapPost("/allowance", async (LeaveAllowanceUpdate input, HttpContext c, SimpleLeaveService s, CancellationToken ct) => Results.Ok(await s.UpdateAllowanceAsync(Me(c), input, ct)));
         group.MapGet("/me/balances", async (HttpContext c, SimpleLeaveService s, CancellationToken ct, string? date = null) => Results.Ok(new { Items = await s.BalancesAsync(Me(c), Employee(c), date, ct) }));
         group.MapGet("/employees/{id:guid}/balances", async (Guid id, HttpContext c, SimpleLeaveService s, CancellationToken ct, string? date = null) => Results.Ok(new { Items = await s.BalancesAsync(Me(c), id, date, ct) }));
         group.MapPost("/evidence", async (LeaveEvidenceInput input, HttpContext c, SimpleLeaveService s, CancellationToken ct) => Results.Ok(await s.UploadAsync(Me(c), input, ct)));

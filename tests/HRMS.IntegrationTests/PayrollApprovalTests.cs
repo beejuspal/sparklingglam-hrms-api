@@ -76,6 +76,28 @@ public sealed class PayrollApprovalTests
         await Assert.ThrowsAsync<PeopleFailure>(() => f.Payroll.PayslipAsync(f.Outsider, slip.LineId, default));
     }
 
+    [SqlServerFact]
+    [Trait("Category", "SqlServer")]
+    public async Task AllLeaveTypesShareOneYearlyPoolThatHrCanChange()
+    {
+        var f = await Fixture.CreateAsync();
+        await f.ApprovedLeaveAsync("CL", new DateTime(2026, 1, 5), 5);
+        await f.ApprovedLeaveAsync("SL", new DateTime(2026, 2, 2), 4);
+
+        var balance = Assert.Single(await f.Leave.BalancesAsync(f.Staff, f.Employee, "2026-01-05", default));
+        Assert.Equal(2082, balance.FiscalYear);
+        Assert.Equal((12m, 9m, 3m), (balance.Entitlement, balance.Used, balance.Remaining));
+        Assert.Equal([("Casual Leave", 5m), ("Sick Leave", 4m)], balance.ByType.Select(item => (item.Name, item.Used)).ToArray());
+
+        await Assert.ThrowsAsync<PeopleFailure>(() => f.Leave.UpdateAllowanceAsync(f.Staff, new(20, ""), default));
+        var allowance = await f.Leave.AllowanceAsync(default);
+        allowance = await f.Leave.UpdateAllowanceAsync(f.Hr, new(15, allowance.Version), default);
+        Assert.Equal(15m, allowance.YearlyDays);
+        var stale = await Assert.ThrowsAsync<PeopleFailure>(() => f.Leave.UpdateAllowanceAsync(f.Hr, new(16, ""), default));
+        Assert.Equal(409, stale.Status);
+        Assert.Equal(6m, Assert.Single(await f.Leave.BalancesAsync(f.Staff, f.Employee, "2026-01-05", default)).Remaining);
+    }
+
     private sealed class Fixture
     {
         private readonly string connection;
@@ -92,7 +114,7 @@ public sealed class PayrollApprovalTests
         {
             this.connection = connection;
             var session = new SessionInfo(Guid.NewGuid(), DateTime.UtcNow, DateTime.UtcNow.AddHours(1), "Otp");
-            string[] all = ["salary.manage", "payroll.approve", "leave.read.all", "leave.request.manage", "leave.request.approve"];
+            string[] all = ["salary.manage", "payroll.approve", "leave.manage", "leave.read.all", "leave.request.manage", "leave.request.approve"];
             Hr = new(Guid.NewGuid(), null, "HR", "hr@example.invalid", [], all, session);
             Admin = new(Guid.NewGuid(), null, "Admin", "admin@example.invalid", [], all, session);
             Staff = new(Guid.NewGuid(), Employee, "Staff", "staff@example.invalid", [], ["salary.read.own", "leave.request.create", "leave.read.own"], session);
@@ -137,6 +159,20 @@ public sealed class PayrollApprovalTests
             await using var c = new SqlConnection(connection);
             var version = await c.ExecuteScalarAsync<byte[]>("SELECT Version FROM [leave].SimpleRequests WHERE Id=@Id;", new { Id = id });
             return (id, Convert.ToBase64String(version!));
+        }
+
+        public async Task ApprovedLeaveAsync(string typeCode, DateTime start, int days)
+        {
+            await ExecuteAsync("""
+                INSERT [leave].Types(Id,OrganizationId,Code,Name,IsActive,ExceedPolicy)
+                SELECT NEWID(),@Org,v.Code,v.Name,1,v.Policy FROM (VALUES('CL',N'Casual Leave','Block'),('SL',N'Sick Leave','Block'),('BL',N'Bereavement Leave','Warn')) v(Code,Name,Policy)
+                WHERE NOT EXISTS(SELECT 1 FROM [leave].Types t WHERE t.OrganizationId=@Org AND t.Code=v.Code);
+                INSERT [leave].SimpleRequests(Id,OrganizationId,EmployeeId,StartDate,EndDate,DayPart,RequestedDays,Reason,Status,WarningsJson,IdempotencyKey,PayloadHash,LeaveTypeId)
+                SELECT @Id,@Org,@Employee,@Start,DATEADD(day,@Days-1,@Start),'Full',@Days,'Test','Approved','[]',NEWID(),REPLICATE('a',64),t.Id
+                FROM [leave].Types t WHERE t.OrganizationId=@Org AND t.Code=@Code;
+                INSERT [leave].SimpleRequestDays(Id,OrganizationId,RequestId,EmployeeId,BusinessDate,DayPart,RequestedUnits,WorkingUnits,CalendarKind,CalendarSnapshotJson,IsBlocking)
+                SELECT NEWID(),@Org,@Id,@Employee,DATEADD(day,n.value,@Start),'Full',1,1,'Working','{}',1 FROM GENERATE_SERIES(0,@Days-1) n;
+                """, new { Id = Guid.NewGuid(), Code = typeCode, Start = start, Days = days });
         }
 
         private async Task ExecuteAsync(string sql, object? extra = null)
