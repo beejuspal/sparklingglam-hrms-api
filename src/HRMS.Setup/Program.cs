@@ -102,7 +102,7 @@ try
             VALUES(@User,@Organization,@Email,@Normalized,'Administrator','Administrator','Active',1);
             """, new { User = user, Organization = organization, Email = email, Normalized = normalized }, transaction);
     }
-    // Bootstrap does not reactivate an existing account. Role grants match migrations 0014, 0015 and 0017 so a fresh database gets
+    // Bootstrap does not reactivate an existing account. Role grants match migrations 0014, 0015, 0017 and 0018 so a fresh database gets
     // leave settings, salary and payroll access: SuperAdmin and AdminHR approve payroll; Finance prepares it but cannot approve.
     await connection.ExecuteAsync("""
         DECLARE @Affected TABLE (UserId uniqueidentifier PRIMARY KEY);
@@ -115,7 +115,7 @@ try
         OUTPUT inserted.RoleId INTO @ChangedRoles
         SELECT @Organization,r.Id,p.Id FROM auth.Roles r CROSS JOIN auth.Permissions p
         WHERE r.OrganizationId=@Organization AND
-          ((r.Code='SuperAdmin' AND p.Code IN ('auth.permissions.manage','auth.sessions.manage','auditlogs.view','reports.view'))
+          ((r.Code='SuperAdmin' AND p.Code IN ('auth.permissions.manage','auth.sessions.manage','auditlogs.view','reports.view','users.manage'))
            OR (r.Code IN ('SuperAdmin','AdminHR') AND p.Code IN ('employees.read','employees.create','employees.update','attendance.read.own','attendance.read.all','attendance.correction.approve','attendance.correction.manage','scheduling.manage','holiday.manage','leave.read.all','leave.request.manage','leave.request.approve'))
            OR (r.Code IN ('SuperAdmin','AdminHR') AND p.Code IN ('leave.manage','salary.manage','payroll.approve'))
            OR (r.Code='Finance' AND p.Code IN ('salary.manage','salary.read.own'))

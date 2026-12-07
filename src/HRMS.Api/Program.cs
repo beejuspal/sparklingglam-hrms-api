@@ -8,6 +8,7 @@ using HRMS.Api.Features.Payroll;
 using HRMS.Api.Features.People;
 using HRMS.Api.Features.Scheduling;
 using HRMS.Api.Features.System.GetStatus;
+using HRMS.Api.Features.Users;
 using HRMS.Api.Middleware;
 using HRMS.Infrastructure.Authentication;
 using HRMS.Infrastructure.Database;
@@ -38,6 +39,7 @@ builder.Services.AddScheduling();
 builder.Services.AddSingleton<LeaveNotificationOutbox>();
 builder.Services.AddLeave();
 builder.Services.AddPayroll();
+builder.Services.AddUsers();
 builder.Services.AddEmployeePhotos();
 builder.Services.AddBasicAttendance(builder.Configuration);
 builder.Services.AddAttendanceCorrections(builder.Configuration);
@@ -55,7 +57,7 @@ app.Use(async (context, next) =>
         context.Request.Path.StartsWithSegments("/api/v1/leave/evidence") ? 3 * 1024 * 1024 :
         context.Request.Path.StartsWithSegments("/api/v1/leave") ? 32 * 1024 :
         context.Request.Path.StartsWithSegments("/api/v1/scheduling") ? 32 * 1024 :
-        context.Request.Path.StartsWithSegments("/api/v1/payroll") ? 32 * 1024 : null;
+        context.Request.Path.StartsWithSegments("/api/v1/payroll") || context.Request.Path.StartsWithSegments("/api/v1/users") ? 32 * 1024 : null;
     if (limit is not null && context.Features.Get<IHttpMaxRequestBodySizeFeature>() is { IsReadOnly: false } bodySize)
         bodySize.MaxRequestBodySize = limit;
     if (limit is not null && context.Request.ContentLength > limit)
@@ -84,6 +86,7 @@ app.MapScheduling();
 app.MapCalendarDates();
 app.MapLeave();
 app.MapPayroll();
+app.MapUsers();
 app.MapEmployeePhotos();
 app.MapBasicAttendance();
 app.MapAttendanceCorrections();

@@ -27,7 +27,7 @@ public sealed class FoundationApiTests
         using var response = await client.GetAsync("/api/v1/system/status");
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         var status = await response.Content.ReadFromJsonAsync<StatusResponse>();
-        Assert.Equal(new StatusResponse("SparklingGlam HRMS API", 9, "email-otp"), status);
+        Assert.Equal(new StatusResponse("SparklingGlam HRMS API", "1.0.0", "email-otp"), status);
         Assert.Matches("^[0-9a-f]{32}$", Assert.Single(response.Headers.GetValues("X-Correlation-ID")));
         Assert.Equal("no-store", response.Headers.CacheControl?.ToString());
     }
@@ -67,6 +67,7 @@ public sealed class FoundationApiTests
     [InlineData("/api/v1/leave/me/balances")]
     [InlineData("/api/v1/payroll/runs")]
     [InlineData("/api/v1/payroll/payslips/me")]
+    [InlineData("/api/v1/users")]
     public async Task SchedulingAndCalendarEndpointsRequireAuthentication(string path)
     {
         await using var factory = Factory();

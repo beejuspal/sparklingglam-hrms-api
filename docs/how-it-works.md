@@ -1,0 +1,27 @@
+# How the API works
+
+One organization, Nepal time (Asia/Kathmandu), NPR, Bikram Sambat dates in the UI. Gregorian `yyyy-MM-dd` on the wire.
+
+## Processes
+- **HRMS.Api**: Minimal API under `/api/v1`. Each feature in `src/HRMS.Api/Features/<Feature>/` has endpoints, models and one service with Dapper SQL.
+- **HRMS.Worker**: one `EmailDeliveryWorker` loop that sends sign-in codes first, then leave emails, from SQL outbox tables.
+- **HRMS.DbMigrator**: applies the numbered scripts in `src/HRMS.DbMigrator/Scripts/` (only when asked). The app never runs DDL.
+- **HRMS.Setup**: operator CLI that creates the first SuperAdmin and the standard roles and permissions.
+
+## Sign-in and access
+- Passwordless: the user enters an email, the worker sends a code, the API sets secure HTTP-only cookies. There are no passwords and no public sign-up.
+- Roles: SuperAdmin, AdminHR, Finance, Manager, Employee. Each role carries permissions; endpoints check permissions, not role names.
+- Accounts: an employee gets an account when HR adds them (Employees). A SuperAdmin manages accounts on **Users**: creates administrator accounts (SuperAdmin, AdminHR or Finance) for non-employees, changes roles and deactivates accounts. Any role or status change signs that person out.
+
+## Main flows
+- **Attendance**: check in/out within office hours or the assigned shift; early checkout needs approval; corrections go through approval.
+- **Calendar**: shifts, workweeks, holidays and BS conversion decide working days.
+- **Leave**: Casual, Sick and Bereavement share one yearly pool per BS fiscal year (default 12 working days, set by HR). Casual and Sick beyond the pool are refused; Bereavement is allowed with a warning. Managers approve their team, HR approves anyone, never their own.
+- **Payroll**: HR or Finance keeps salary structures (basic, allowances, deductions, SSF opt-in, optional CIT). A monthly run is Draft → Submitted → Approved (SuperAdmin or AdminHR, not the submitter) or sent back. SSF is 11% employee and 20% employer of earned basic; TDS uses the tax slab table (empty now, so TDS = 0). Approval locks that month's leave and attendance-correction approvals, and employees then see their payslips.
+
+## Rules that hold everywhere
+- Every query is scoped to the organization from server config. Money is `decimal`. Edits check a version (rowversion); retryable creates take an idempotency key.
+- Errors are ProblemDetails with a stable code (403, 404, 409).
+- Secrets live in .NET User Secrets; nothing secret, no OTPs, tokens or salary values are logged.
+
+History of how this was built: [docs/history.md](history.md) and [docs/history/](history/).
