@@ -14,7 +14,7 @@ using Microsoft.Extensions.Options;
 namespace HRMS.Api.Features.Payroll;
 
 /// <summary>
-/// Salary structures, payroll settings, payroll runs and payslips. salary.manage covers HR/finance work; payroll.approve
+/// Salary structures, payroll settings, payroll runs and payslips. salary.manage covers HR/finance work; payroll.approve (SuperAdmin and AdminHR)
 /// approves runs (never the submitter); salary.read.own reads one's own structure and approved payslips. Salary values are never logged.
 /// </summary>
 public sealed partial class PayrollService(SqlConnectionFactory connections, IOptions<AuthOptions> authentication, TimeProvider clock, SchedulingService scheduling)

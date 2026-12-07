@@ -98,6 +98,23 @@ public sealed class PayrollApprovalTests
         Assert.Equal(6m, Assert.Single(await f.Leave.BalancesAsync(f.Staff, f.Employee, "2026-01-05", default)).Remaining);
     }
 
+    [SqlServerFact]
+    [Trait("Category", "SqlServer")]
+    public async Task Migration0017LetsSuperAdminAndAdminHrApprovePayrollButNotFinance()
+    {
+        var f = await Fixture.CreateAsync();
+        await f.AddRolesAsync("SuperAdmin", "AdminHR", "Finance");
+        var name = typeof(HRMS.DbMigrator.MigrationRunner).Assembly.GetManifestResourceNames().Single(item => item.EndsWith("0017_AdminHrApprovesPayroll.sql", StringComparison.Ordinal));
+        await using (var stream = typeof(HRMS.DbMigrator.MigrationRunner).Assembly.GetManifestResourceStream(name)!)
+        using (var reader = new StreamReader(stream))
+        {
+            var script = await reader.ReadToEndAsync();
+            foreach (var batch in System.Text.RegularExpressions.Regex.Split(script, @"^\s*GO\s*$", System.Text.RegularExpressions.RegexOptions.Multiline).Where(text => text.Trim().Length > 0))
+                await f.RunAsync(batch);
+        }
+        Assert.Equal(["AdminHR", "SuperAdmin"], await f.RolesWithAsync("payroll.approve"));
+    }
+
     private sealed class Fixture
     {
         private readonly string connection;
@@ -173,6 +190,27 @@ public sealed class PayrollApprovalTests
                 INSERT [leave].SimpleRequestDays(Id,OrganizationId,RequestId,EmployeeId,BusinessDate,DayPart,RequestedUnits,WorkingUnits,CalendarKind,CalendarSnapshotJson,IsBlocking)
                 SELECT NEWID(),@Org,@Id,@Employee,DATEADD(day,n.value,@Start),'Full',1,1,'Working','{}',1 FROM GENERATE_SERIES(0,@Days-1) n;
                 """, new { Id = Guid.NewGuid(), Code = typeCode, Start = start, Days = days });
+        }
+
+        public async Task AddRolesAsync(params string[] codes)
+        {
+            foreach (var code in codes)
+                await ExecuteAsync("INSERT auth.Roles(Id,OrganizationId,Code,Name) VALUES(NEWID(),@Org,@Code,@Code);", new { Code = code });
+        }
+
+        public async Task RunAsync(string sql)
+        {
+            await using var c = new SqlConnection(connection);
+            await c.ExecuteAsync(sql);
+        }
+
+        public async Task<string[]> RolesWithAsync(string permission)
+        {
+            await using var c = new SqlConnection(connection);
+            return (await c.QueryAsync<string>("""
+                SELECT r.Code FROM auth.Roles r JOIN auth.RolePermissions rp ON rp.OrganizationId=r.OrganizationId AND rp.RoleId=r.Id
+                JOIN auth.Permissions p ON p.Id=rp.PermissionId WHERE r.OrganizationId=@Org AND p.Code=@Permission ORDER BY r.Code;
+                """, new { Org = org, Permission = permission })).ToArray();
         }
 
         private async Task ExecuteAsync(string sql, object? extra = null)

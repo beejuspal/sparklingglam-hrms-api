@@ -102,7 +102,8 @@ try
             VALUES(@User,@Organization,@Email,@Normalized,'Administrator','Administrator','Active',1);
             """, new { User = user, Organization = organization, Email = email, Normalized = normalized }, transaction);
     }
-    // Bootstrap does not reactivate an existing account or grant salary/payroll authority implicitly.
+    // Bootstrap does not reactivate an existing account. Role grants match migrations 0014, 0015 and 0017 so a fresh database gets
+    // leave settings, salary and payroll access: SuperAdmin and AdminHR approve payroll; Finance prepares it but cannot approve.
     await connection.ExecuteAsync("""
         DECLARE @Affected TABLE (UserId uniqueidentifier PRIMARY KEY);
         DECLARE @ChangedRoles TABLE (RoleId uniqueidentifier);
@@ -116,6 +117,9 @@ try
         WHERE r.OrganizationId=@Organization AND
           ((r.Code='SuperAdmin' AND p.Code IN ('auth.permissions.manage','auth.sessions.manage','auditlogs.view','reports.view'))
            OR (r.Code IN ('SuperAdmin','AdminHR') AND p.Code IN ('employees.read','employees.create','employees.update','attendance.read.own','attendance.read.all','attendance.correction.approve','attendance.correction.manage','scheduling.manage','holiday.manage','leave.read.all','leave.request.manage','leave.request.approve'))
+           OR (r.Code IN ('SuperAdmin','AdminHR') AND p.Code IN ('leave.manage','salary.manage','payroll.approve'))
+           OR (r.Code='Finance' AND p.Code IN ('salary.manage','salary.read.own'))
+           OR (r.Code IN ('Employee','Manager','AdminHR') AND p.Code='salary.read.own')
            OR (r.Code='Employee' AND p.Code IN ('employees.read.own','attendance.read.own','attendance.write.own','attendance.correction.create','holiday.select.own','leave.read.own','leave.request.create'))
            OR (r.Code='Manager' AND p.Code IN ('employees.read.own','employees.read.team','attendance.read.own','attendance.read.team','leave.request.approve','attendance.correction.approve','holiday.select.own','leave.read.own','leave.read.team','leave.request.create')))
           AND NOT EXISTS(SELECT 1 FROM auth.RolePermissions rp WHERE rp.OrganizationId=@Organization AND rp.RoleId=r.Id AND rp.PermissionId=p.Id);

@@ -15,7 +15,7 @@ Passwordless email OTP auth; people/org; attendance with office-hour gating and 
 - Scope every query by the server-configured `OrganizationId`. Employee identity and clock come from the server.
 - Money is `decimal`; events UTC `datetime2`; business dates `date`; UI shows BS.
 - Mutations use short explicit transactions, rowversion checks, idempotency on retryable creates and history rows in the same transaction.
-- No self-approval: leave, corrections, early checkout and payroll (approver ≠ submitter). No one edits their own salary.
+- No self-approval: leave, corrections, early checkout and payroll (approver ≠ submitter). Payroll approvers: SuperAdmin and AdminHR (`payroll.approve`); Finance has `salary.manage` only. No one edits their own salary.
 - An approved payroll month blocks leave and correction approvals for its dates.
 - ProblemDetails with stable codes: 403 forbidden, 404 missing/concealed, 409 conflict.
 - Never log secrets, OTPs, tokens, connection strings or salary values. Never print User Secrets.
