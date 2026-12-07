@@ -19,5 +19,9 @@ public static class NepalFiscalYear
         return (BikramSambatCalendar.ToGregorian(new(bsYear, bsMonth, 1)),
             BikramSambatCalendar.ToGregorian(new(bsYear, bsMonth, BikramSambatCalendar.DaysInMonth(bsYear, bsMonth))));
     }
+    /// <summary>A payroll draft may be created up to the current BS month, never for a later one.</summary>
+    public static bool IsFutureMonth(int bsYear, int bsMonth, DateOnly today) => Month(bsYear, bsMonth).From > today;
+    /// <summary>A payroll run may be submitted and approved only after its last day (today in the organization's time zone).</summary>
+    public static bool HasEnded(int bsYear, int bsMonth, DateOnly today) => Month(bsYear, bsMonth).To < today;
     public static string Label(int fiscalYear) => $"{fiscalYear}/{(fiscalYear + 1) % 100:D2}";
 }

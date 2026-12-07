@@ -35,10 +35,14 @@ public sealed partial class SimpleLeaveService
         {
             var type = await TypeAsync(c, tx, typeId, ct);
             if (type is null || !type.IsActive) throw PeopleFailure.Missing();
-            var check = await CheckBalanceAsync(c, tx, employee, days, ct);
-            balances = check.Balances; exceeds = check.Exceeds; block = type.ExceedPolicy == "Block";
-            if (exceeds) warnings.Add(block ? "This request is more than your remaining yearly leave balance and cannot be submitted."
-                : $"This request is more than your remaining yearly leave balance. {type.Name} can still be submitted for review.");
+            if (!type.IsPaid) warnings.Add("Unpaid leave does not use your yearly leave balance. Approved days are deducted from salary.");
+            else
+            {
+                var check = await CheckBalanceAsync(c, tx, employee, days, ct);
+                balances = check.Balances; exceeds = check.Exceeds; block = type.ExceedPolicy == "Block";
+                if (exceeds) warnings.Add(block ? "This request is more than your remaining yearly leave balance and cannot be submitted."
+                    : $"This request is more than your remaining yearly leave balance. {type.Name} can still be submitted for review.");
+            }
         }
         return new(new(employee, Day(from), Day(to), input.DayPart, days.Sum(day => day.RequestedUnits), SimpleLeaveRules.WorkingTotal(days.Select(day => day.WorkingUnits)), warnings.ToArray(), days, balances, exceeds),
             calendar.Days.Select(day => global::System.Text.Json.JsonSerializer.Serialize(day, Json)).ToArray(), reviewers, block);

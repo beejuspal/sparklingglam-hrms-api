@@ -159,8 +159,42 @@ public sealed class PayrollCalculatorTests
 public sealed class PaidDaysTests
 {
     private static readonly DateOnly Day = new(2026, 12, 1);
-    private static PayDay Working(bool attended = false, decimal leave = 0, bool future = false, bool employed = true) =>
-        new(Day, "WorkingDay", null, employed, attended, leave, future);
+    private static PayDay Working(bool attended = false, decimal leave = 0, bool future = false, bool employed = true, bool noCheckOut = false, decimal unpaid = 0) =>
+        new(Day, "WorkingDay", null, employed, attended, leave, future, noCheckOut, unpaid);
+
+    [Fact]
+    public void OwnerExample_23Attended_2Leave_1Absent_1NoCheckOut_4WeeklyOffs()
+    {
+        // 31-day month: 27 working days and 4 weekly offs.
+        var days = Enumerable.Repeat(Working(attended: true), 23)
+            .Concat(Enumerable.Repeat(Working(leave: 1), 2))
+            .Append(Working())
+            .Append(Working(noCheckOut: true))
+            .Concat(Enumerable.Repeat(new PayDay(Day, "WeeklyOff", null, true, false, 0, false), 4));
+        var result = PaidDays.Count(days);
+        Assert.Equal(29m, result.PaidDays);
+        Assert.Equal(2m, result.AbsentDays);
+        Assert.Equal(1m, result.NoCheckOutDays);
+        var pay = PayrollCalculator.Calculate(new(31, result.PaidDays, 31_000, [], [], false, 0, null, [], new(0.11m, 0.20m, true, null)));
+        Assert.Equal(29_000m, pay.EarnedBasic); // 31,000 / 31 = 1,000 per day; 2 unpaid days
+    }
+
+    [Fact]
+    public void UnpaidLeaveIsNotPaidAndIsReportedApartFromAbsence()
+    {
+        var result = PaidDays.Count([Working(unpaid: 1), Working(unpaid: 0.5m), Working(unpaid: 0.5m, attended: true), Working(unpaid: 0.5m, leave: 0.5m), Working(unpaid: 1, future: true)]);
+        Assert.Equal(1m, result.PaidDays);              // 0 + 0 + 0.5 + 0.5 + 0 (approved unpaid leave on a future day is still unpaid)
+        Assert.Equal(3.5m, result.UnpaidLeaveDays);
+        Assert.Equal(0.5m, result.AbsentDays);          // second day: half unpaid leave, half not covered
+    }
+
+    [Fact]
+    public void LeaveOrAttendanceCoversADayWithoutCheckOut()
+    {
+        var result = PaidDays.Count([Working(noCheckOut: true, leave: 1), Working(noCheckOut: true, leave: 0.5m)]);
+        Assert.Equal(1.5m, result.PaidDays);
+        Assert.Equal(0.5m, result.NoCheckOutDays);
+    }
 
     [Fact]
     public void AttendedLeaveWeeklyOffAndPaidHolidaysArePaid()

@@ -18,14 +18,15 @@ public sealed partial class PayrollService
         (SELECT COALESCE(SUM(l.Gross),0) FROM payroll.RunLines l WHERE l.OrganizationId=r.OrganizationId AND l.RunId=r.Id) TotalGross,
         (SELECT COALESCE(SUM(l.Net),0) FROM payroll.RunLines l WHERE l.OrganizationId=r.OrganizationId AND l.RunId=r.Id) TotalNet
         """;
-    private const string LineColumns = "l.Id,l.EmployeeId,e.EmployeeCode,e.FirstName+' '+e.LastName EmployeeName,l.PaidDays,l.AbsentDays,l.BasicMonthly,l.EarnedBasic,l.Allowances,l.IncludeFestival,l.FestivalAmount,l.Festival,l.Gross,l.SsfEmployee,l.SsfEmployer,l.Cit,l.Tds,l.OtherDeductions,l.TotalDeductions,l.Net,l.ItemsJson,l.WarningsJson";
+    private const string LineColumns = "l.Id,l.EmployeeId,e.EmployeeCode,e.FirstName+' '+e.LastName EmployeeName,l.PaidDays,l.AbsentDays,l.UnpaidLeaveDays,l.BasicMonthly,l.EarnedBasic,l.Allowances,l.IncludeFestival,l.FestivalAmount,l.Festival,l.Gross,l.SsfEmployee,l.SsfEmployer,l.Cit,l.Tds,l.OtherDeductions,l.TotalDeductions,l.Net,l.ItemsJson,l.WarningsJson";
     private const string LineJoin = "payroll.RunLines l JOIN people.Employees e ON e.OrganizationId=l.OrganizationId AND e.Id=l.EmployeeId";
 
     public async Task<PayrollRunItem[]> RunsAsync(MeResponse me, CancellationToken ct)
     {
         Require(me, "salary.manage", "payroll.approve");
         await using var c = await connections.OpenAsync(ct);
-        return (await c.QueryAsync<RunRow>(Cmd($"SELECT {RunColumns} FROM payroll.Runs r WHERE r.OrganizationId=@Org ORDER BY r.BsYear DESC,r.BsMonth DESC;", new { Org }, null, ct))).Select(row => row.Item()).ToArray();
+        var today = await TodayAsync(c, null, ct);
+        return (await c.QueryAsync<RunRow>(Cmd($"SELECT {RunColumns} FROM payroll.Runs r WHERE r.OrganizationId=@Org ORDER BY r.BsYear DESC,r.BsMonth DESC;", new { Org }, null, ct))).Select(row => row.Item(today)).ToArray();
     }
 
     public async Task<PayrollRunDetail> RunAsync(MeResponse me, Guid id, CancellationToken ct)
@@ -42,6 +43,8 @@ public sealed partial class PayrollService
         try { month = NepalFiscalYear.Month(input.BsYear, input.BsMonth); }
         catch (ArgumentOutOfRangeException) { throw PeopleFailure.Invalid(); }
         await using var c = await connections.OpenAsync(ct); await using var tx = await c.BeginTransactionAsync(ct);
+        if (NepalFiscalYear.IsFutureMonth(input.BsYear, input.BsMonth, DateOnly.FromDateTime(await TodayAsync(c, tx, ct))))
+            throw PeopleFailure.Conflict("Payroll can't be created for a future month. Create it once the month has started.");
         if (await c.ExecuteScalarAsync<int>(Cmd("SELECT COUNT(*) FROM payroll.Runs WITH(UPDLOCK,HOLDLOCK) WHERE OrganizationId=@Org AND BsYear=@Year AND BsMonth=@Month;", new { Org, Year = input.BsYear, Month = input.BsMonth }, tx, ct)) > 0)
             throw PeopleFailure.Conflict("A payroll run already exists for this month. Open it instead.");
         var id = Guid.NewGuid();
@@ -93,6 +96,8 @@ public sealed partial class PayrollService
         await using var c = await connections.OpenAsync(ct); await using var tx = await c.BeginTransactionAsync(ct);
         if (action == "Approve") await PayrollPeriodLock.LockForApprovalAsync(c, tx, Org, ct);
         var run = await LockedRunAsync(c, tx, id, input.Version, ct);
+        if (action is "Submit" or "Approve" && !NepalFiscalYear.HasEnded(run.BsYear, run.BsMonth, DateOnly.FromDateTime(await TodayAsync(c, tx, ct))))
+            throw PeopleFailure.Conflict($"This month has not ended yet. Payroll can be {(action == "Submit" ? "submitted" : "approved")} from the day after the month's last day.");
         switch (action)
         {
             case "Submit":
@@ -130,11 +135,15 @@ public sealed partial class PayrollService
 
         var employees = (await c.QueryAsync<EmployeeRow>(Cmd("SELECT Id,EmployeeCode,FirstName+' '+LastName FullName,Status,JoiningDate,LeavingDate FROM people.Employees WHERE OrganizationId=@Org AND JoiningDate<=@To AND (LeavingDate IS NULL OR LeavingDate>=@From) AND (Status='Active' OR LeavingDate IS NOT NULL) ORDER BY EmployeeCode;", new { Org, From = from, To = to }, tx, ct))).ToArray();
         var structures = (await StructuresAsync(c, tx, null, to, ct)).GroupBy(item => item.EmployeeId).ToDictionary(group => group.Key, group => group.OrderByDescending(item => item.EffectiveFrom, StringComparer.Ordinal).First());
-        var attended = (await c.QueryAsync<(Guid EmployeeId, DateTime Date)>(Cmd("SELECT EmployeeId,WorkingDate FROM attendance.AttendanceRecords WHERE OrganizationId=@Org AND WorkingDate BETWEEN @From AND @To;", new { Org, From = from, To = to }, tx, ct))).ToHashSet();
-        var leave = (await c.QueryAsync<(Guid EmployeeId, DateTime Date, decimal Units)>(Cmd("""
-            SELECT d.EmployeeId,d.BusinessDate,SUM(d.RequestedUnits) FROM [leave].SimpleRequestDays d JOIN [leave].SimpleRequests r ON r.OrganizationId=d.OrganizationId AND r.Id=d.RequestId
+        // Completeness is 'Open' while a session has no check-out; approved corrections and early-checkout approvals close it.
+        var attended = (await c.QueryAsync<(Guid EmployeeId, DateTime Date, bool Complete)>(Cmd("SELECT EmployeeId,WorkingDate,CAST(CASE WHEN Completeness='Complete' THEN 1 ELSE 0 END AS bit) FROM attendance.AttendanceRecords WHERE OrganizationId=@Org AND WorkingDate BETWEEN @From AND @To;", new { Org, From = from, To = to }, tx, ct)))
+            .ToDictionary(row => (row.EmployeeId, row.Date), row => row.Complete);
+        var leave = (await c.QueryAsync<(Guid EmployeeId, DateTime Date, decimal Paid, decimal Unpaid)>(Cmd("""
+            SELECT d.EmployeeId,d.BusinessDate,SUM(CASE WHEN COALESCE(t.IsPaid,1)=1 THEN d.RequestedUnits ELSE 0 END),SUM(CASE WHEN t.IsPaid=0 THEN d.RequestedUnits ELSE 0 END)
+            FROM [leave].SimpleRequestDays d JOIN [leave].SimpleRequests r ON r.OrganizationId=d.OrganizationId AND r.Id=d.RequestId
+            LEFT JOIN [leave].Types t ON t.OrganizationId=r.OrganizationId AND t.Id=r.LeaveTypeId
             WHERE d.OrganizationId=@Org AND r.Status='Approved' AND d.BusinessDate BETWEEN @From AND @To GROUP BY d.EmployeeId,d.BusinessDate;
-            """, new { Org, From = from, To = to }, tx, ct))).ToDictionary(row => (row.EmployeeId, row.Date), row => row.Units);
+            """, new { Org, From = from, To = to }, tx, ct))).ToDictionary(row => (row.EmployeeId, row.Date), row => (row.Paid, row.Unpaid));
         var slabs = (await c.QueryAsync<SlabRow>(Cmd("SELECT TaxStatus,UpperLimit,Rate FROM payroll.TaxSlabs WHERE OrganizationId=@Org AND FiscalYear=@Year ORDER BY TaxStatus,SortOrder;", new { Org, Year = run.FiscalYear }, tx, ct)))
             .GroupBy(row => row.TaxStatus).ToDictionary(group => group.Key, group => group.Select(row => new TaxSlab(row.UpperLimit, row.Rate)).ToArray());
         var today = await TodayAsync(c, tx, ct);
@@ -165,11 +174,16 @@ public sealed partial class PayrollService
             {
                 var kind = calendar.TryGetValue(date, out var value) ? value : ("Unconfigured", null);
                 var employed = date >= employee.JoiningDate && (employee.LeavingDate is null || date <= employee.LeavingDate);
-                days.Add(new(DateOnly.FromDateTime(date), kind.Item1, kind.Item2, employed, attended.Contains((employee.Id, date)),
-                    leave.GetValueOrDefault((employee.Id, date)), date > today));
+                var record = attended.TryGetValue((employee.Id, date), out var complete) ? complete : (bool?)null;
+                var leaveUnits = leave.GetValueOrDefault((employee.Id, date));
+                // A session still open today is not penalised; an unclosed session on a past day is.
+                days.Add(new(DateOnly.FromDateTime(date), kind.Item1, kind.Item2, employed, record == true || (record == false && date >= today),
+                    leaveUnits.Paid, date > today, record == false && date < today, leaveUnits.Unpaid));
             }
             var paid = PaidDays.Count(days);
             if (paid.AbsentDays > 0) warnings.Add($"{paid.AbsentDays:0.#} working day(s) without attendance or approved leave are unpaid.");
+            if (paid.NoCheckOutDays > 0) warnings.Add($"{paid.NoCheckOutDays:0.#} of those day(s) have a check-in but no check-out. The employee can request an attendance correction; recalculate after it is approved.");
+            if (paid.UnpaidLeaveDays > 0) warnings.Add($"{paid.UnpaidLeaveDays:0.#} day(s) of approved unpaid leave are not paid.");
             if (paid.UnconfiguredDays > 0) warnings.Add($"{paid.UnconfiguredDays} day(s) have no confirmed work calendar and were counted as paid.");
             var choice = festival.GetValueOrDefault(employee.Id);
             var festivalAmount = choice.Include ? choice.Amount ?? structure.BasicMonthly : (decimal?)null;
@@ -179,9 +193,9 @@ public sealed partial class PayrollService
                 structure.SsfEnrolled, structure.CitMonthly, festivalAmount, slabs.GetValueOrDefault(structure.TaxStatus) ?? [], settings));
             warnings.AddRange(result.Warnings);
             await c.ExecuteAsync(Cmd("""
-                INSERT payroll.RunLines(Id,OrganizationId,RunId,EmployeeId,StructureId,PaidDays,AbsentDays,BasicMonthly,EarnedBasic,Allowances,IncludeFestival,FestivalAmount,Festival,Gross,
+                INSERT payroll.RunLines(Id,OrganizationId,RunId,EmployeeId,StructureId,PaidDays,AbsentDays,UnpaidLeaveDays,BasicMonthly,EarnedBasic,Allowances,IncludeFestival,FestivalAmount,Festival,Gross,
                     SsfEmployee,SsfEmployer,Cit,Tds,OtherDeductions,TotalDeductions,Net,ItemsJson,WarningsJson)
-                VALUES(NEWID(),@Org,@Run,@Employee,@Structure,@Paid,@Absent,@Basic,@EarnedBasic,@Allowances,@Include,@FestivalAmount,@Festival,@Gross,
+                VALUES(NEWID(),@Org,@Run,@Employee,@Structure,@Paid,@Absent,@UnpaidLeave,@Basic,@EarnedBasic,@Allowances,@Include,@FestivalAmount,@Festival,@Gross,
                     @SsfEmployee,@SsfEmployer,@Cit,@Tds,@Other,@Total,@Net,@Items,@Warnings);
                 """, new
             {
@@ -191,6 +205,7 @@ public sealed partial class PayrollService
                 Structure = structure.Id,
                 Paid = paid.PaidDays,
                 Absent = paid.AbsentDays,
+                UnpaidLeave = paid.UnpaidLeaveDays,
                 Basic = structure.BasicMonthly,
                 result.EarnedBasic,
                 result.Allowances,
@@ -223,10 +238,11 @@ public sealed partial class PayrollService
     private async Task<PayrollRunDetail> DetailAsync(SqlConnection c, DbTransaction? tx, Guid id, CancellationToken ct)
     {
         var run = await c.QuerySingleOrDefaultAsync<RunRow>(Cmd($"SELECT {RunColumns} FROM payroll.Runs r WHERE r.OrganizationId=@Org AND r.Id=@Id;", new { Org, Id = id }, tx, ct)) ?? throw PeopleFailure.Missing();
+        var today = await TodayAsync(c, tx, ct);
         var lines = (await c.QueryAsync<LineRow>(Cmd($"SELECT {LineColumns} FROM {LineJoin} WHERE l.OrganizationId=@Org AND l.RunId=@Id ORDER BY e.EmployeeCode;", new { Org, Id = id }, tx, ct))).Select(row => row.Item()).ToArray();
         var history = (await c.QueryAsync<PayrollHistoryItem>(Cmd("SELECT ActorUserId,Action,Remarks,CreatedAtUtc FROM payroll.RunHistory WHERE OrganizationId=@Org AND RunId=@Id ORDER BY CreatedAtUtc,Id;", new { Org, Id = id }, tx, ct)))
             .Select(item => item with { CreatedAtUtc = Utc(item.CreatedAtUtc) }).ToArray();
-        return new(run.Item(), lines, history);
+        return new(run.Item(today), lines, history);
     }
 
     private Task HistoryAsync(SqlConnection c, DbTransaction tx, Guid run, Guid actor, string action, string? remarks, CancellationToken ct) =>
@@ -250,8 +266,8 @@ public sealed partial class PayrollService
         public byte[] Version { get; set; } = []; public int EmployeeCount { get; set; }
         public decimal TotalGross { get; set; }
         public decimal TotalNet { get; set; }
-        public PayrollRunItem Item() => new(Id, BsYear, BsMonth, FiscalYear, Day(FromDate), Day(ToDate), MonthDays, Status, JsonSerializer.Deserialize<string[]>(WarningsJson, Json) ?? [],
-            EmployeeCount, TotalGross, TotalNet, CreatedByUserId, SubmittedByUserId, Utc(SubmittedAtUtc), ApprovedByUserId, Utc(ApprovedAtUtc), Utc(CalculatedAtUtc), Convert.ToBase64String(Version));
+        public PayrollRunItem Item(DateTime today) => new(Id, BsYear, BsMonth, FiscalYear, Day(FromDate), Day(ToDate), MonthDays, Status, JsonSerializer.Deserialize<string[]>(WarningsJson, Json) ?? [],
+            EmployeeCount, TotalGross, TotalNet, CreatedByUserId, SubmittedByUserId, Utc(SubmittedAtUtc), ApprovedByUserId, Utc(ApprovedAtUtc), Utc(CalculatedAtUtc), Convert.ToBase64String(Version), ToDate < today);
     }
 
     private sealed class LineRow
@@ -261,6 +277,7 @@ public sealed partial class PayrollService
         public string EmployeeCode { get; set; } = ""; public string EmployeeName { get; set; } = "";
         public decimal PaidDays { get; set; }
         public decimal AbsentDays { get; set; }
+        public decimal UnpaidLeaveDays { get; set; }
         public decimal BasicMonthly { get; set; }
         public decimal EarnedBasic { get; set; }
         public decimal Allowances { get; set; }
@@ -277,6 +294,6 @@ public sealed partial class PayrollService
         public decimal Net { get; set; }
         public string ItemsJson { get; set; } = "[]"; public string WarningsJson { get; set; } = "[]";
         public PayrollLineItem Item() => new(Id, EmployeeId, EmployeeCode, EmployeeName, PaidDays, AbsentDays, BasicMonthly, EarnedBasic, Allowances, IncludeFestival, FestivalAmount, Festival, Gross,
-            SsfEmployee, SsfEmployer, Cit, Tds, OtherDeductions, TotalDeductions, Net, JsonSerializer.Deserialize<PayLine[]>(ItemsJson, Json) ?? [], JsonSerializer.Deserialize<string[]>(WarningsJson, Json) ?? []);
+            SsfEmployee, SsfEmployer, Cit, Tds, OtherDeductions, TotalDeductions, Net, JsonSerializer.Deserialize<PayLine[]>(ItemsJson, Json) ?? [], JsonSerializer.Deserialize<string[]>(WarningsJson, Json) ?? [], UnpaidLeaveDays);
     }
 }

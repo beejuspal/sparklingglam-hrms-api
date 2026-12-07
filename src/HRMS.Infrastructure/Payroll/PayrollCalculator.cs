@@ -107,35 +107,50 @@ public static class PayrollCalculator
     }
 }
 
-/// <summary>Calendar facts for one day of a payroll month.</summary>
-public sealed record PayDay(DateOnly Date, string CalendarKind, bool? HolidayIsPaid, bool InEmployment, bool HasAttendance, decimal ApprovedLeaveUnits, bool IsFuture);
-public sealed record PaidDaysResult(decimal PaidDays, decimal AbsentDays, int UnconfiguredDays, int FutureDays);
+/// <summary>
+/// Calendar facts for one day of a payroll month. HasAttendance means a completed attendance (checked out, or still open today).
+/// CheckOutMissing marks a past day whose attendance was never closed. Leave units are approved paid and unpaid leave.
+/// </summary>
+public sealed record PayDay(DateOnly Date, string CalendarKind, bool? HolidayIsPaid, bool InEmployment, bool HasAttendance, decimal ApprovedLeaveUnits, bool IsFuture,
+    bool CheckOutMissing = false, decimal UnpaidLeaveUnits = 0);
+/// <summary>AbsentDays includes NoCheckOutDays. UnpaidLeaveDays are reported separately from absence.</summary>
+public sealed record PaidDaysResult(decimal PaidDays, decimal AbsentDays, int UnconfiguredDays, int FutureDays, decimal UnpaidLeaveDays = 0, decimal NoCheckOutDays = 0);
 
 public static class PaidDays
 {
     /// <summary>
-    /// Weekly offs, paid holidays, attended working days and approved leave are paid. An unattended working day without approved
-    /// leave is unpaid absence (half a day when half-day leave covers it). Days outside employment and unpaid holidays are not paid.
+    /// Weekly offs, paid holidays, attended working days and approved paid leave are paid. Approved unpaid leave is not paid.
+    /// A working day without completed attendance or approved leave is unpaid absence (half a day when half-day leave covers it);
+    /// a check-in that was never checked out does not count as attendance. Days outside employment and unpaid holidays are not paid.
     /// Unconfigured calendar days and future days are paid but reported so payroll can review them.
     /// </summary>
     public static PaidDaysResult Count(IEnumerable<PayDay> days)
     {
-        decimal paid = 0, absent = 0; int unconfigured = 0, future = 0;
+        decimal paid = 0, absent = 0, unpaidLeave = 0, noCheckOut = 0; int unconfigured = 0, future = 0;
         foreach (var day in days)
         {
             if (!day.InEmployment) continue;
+            var unpaid = Math.Min(1m, day.UnpaidLeaveUnits);
             switch (day.CalendarKind)
             {
                 case "WeeklyOff": paid += 1; break;
                 case "Holiday": if (day.HolidayIsPaid != false) paid += 1; break;
                 case "WorkingDay":
-                    if (day.HasAttendance) { paid += 1; break; }
-                    if (day.IsFuture) { paid += 1; future++; break; }
-                    var missing = Math.Max(0m, 1m - Math.Min(1m, day.ApprovedLeaveUnits));
-                    absent += missing; paid += 1m - missing; break;
-                default: paid += 1; unconfigured++; break;
+                    unpaidLeave += unpaid;
+                    if (day.HasAttendance || day.IsFuture)
+                    {
+                        paid += 1m - unpaid;
+                        if (!day.HasAttendance) future++;
+                        break;
+                    }
+                    var covered = Math.Min(1m - unpaid, day.ApprovedLeaveUnits);
+                    var missing = 1m - unpaid - covered;
+                    absent += missing; paid += covered;
+                    if (day.CheckOutMissing) noCheckOut += missing;
+                    break;
+                default: unpaidLeave += unpaid; paid += 1m - unpaid; unconfigured++; break;
             }
         }
-        return new(paid, absent, unconfigured, future);
+        return new(paid, absent, unconfigured, future, unpaidLeave, noCheckOut);
     }
 }

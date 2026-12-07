@@ -21,6 +21,39 @@ public sealed class PayrollApprovalTests
 
     [SqlServerFact]
     [Trait("Category", "SqlServer")]
+    public async Task FutureMonthsAreRefusedAndOpenMonthsCannotBeSubmittedOrApproved()
+    {
+        var f = await Fixture.CreateAsync();
+        var (from, to) = HRMS.Infrastructure.Payroll.NepalFiscalYear.Month(Year, Month);
+        var kathmandu = TimeSpan.FromMinutes(345);
+        DateTimeOffset Local(DateOnly day, int hour, int minute) => new(day.ToDateTime(new TimeOnly(hour, minute)), kathmandu);
+
+        f.Clock.Now = Local(from, 0, 0).AddMinutes(-1); // 23:59 on the last day of the previous month
+        var future = await Assert.ThrowsAsync<PeopleFailure>(() => f.Payroll.CreateRunAsync(f.Hr, new(Year, Month), default));
+        Assert.Equal(409, future.Status);
+
+        f.Clock.Now = Local(from, 0, 0); // first minute of the month: drafting is allowed
+        var run = await f.Payroll.CreateRunAsync(f.Hr, new(Year, Month), default);
+        Assert.False(run.Run.MonthEnded);
+        await Assert.ThrowsAsync<PeopleFailure>(() => f.Payroll.CreateRunAsync(f.Hr, new(Year + 1, 1), default));
+
+        f.Clock.Now = Local(to, 23, 59); // last minute of the month
+        var early = await Assert.ThrowsAsync<PeopleFailure>(() => f.Payroll.TransitionAsync(f.Hr, run.Run.Id, "Submit", new(run.Run.Version), default));
+        Assert.Equal(409, early.Status);
+
+        f.Clock.Now = Local(to.AddDays(1), 0, 0); // the month is over
+        run = await f.Payroll.RecalculateAsync(f.Hr, run.Run.Id, new(run.Run.Version), default);
+        Assert.True(run.Run.MonthEnded);
+        run = await f.Payroll.TransitionAsync(f.Hr, run.Run.Id, "Submit", new(run.Run.Version), default);
+
+        f.Clock.Now = Local(to, 12, 0); // a clock that has gone back still cannot approve an open month
+        await Assert.ThrowsAsync<PeopleFailure>(() => f.Payroll.TransitionAsync(f.Admin, run.Run.Id, "Approve", new(run.Run.Version), default));
+        f.Clock.Now = Local(to.AddDays(1), 0, 1);
+        Assert.Equal("Approved", (await f.Payroll.TransitionAsync(f.Admin, run.Run.Id, "Approve", new(run.Run.Version), default)).Run.Status);
+    }
+
+    [SqlServerFact]
+    [Trait("Category", "SqlServer")]
     public async Task SubmitterCannotApproveAndAnotherApproverCan()
     {
         var f = await Fixture.CreateAsync();
@@ -100,6 +133,45 @@ public sealed class PayrollApprovalTests
 
     [SqlServerFact]
     [Trait("Category", "SqlServer")]
+    public async Task UnpaidLeaveSkipsThePoolAndPayrollDeductsUnpaidLeaveAndDaysWithoutCheckOut()
+    {
+        var f = await Fixture.CreateAsync();
+        var (from, to) = HRMS.Infrastructure.Payroll.NepalFiscalYear.Month(Year, Month);
+        var start = from.ToDateTime(TimeOnly.MinValue);
+        var monthDays = to.DayNumber - from.DayNumber + 1;
+        // Every day is a working day. Day 0: checked in, never checked out. Day 1: nothing. Days 2-3: Casual. Day 4: Unpaid. Rest: attended.
+        await f.RunAsync($"""
+            DECLARE @Shift uniqueidentifier=NEWID();
+            INSERT scheduling.WorkShifts(Id,OrganizationId,Code,Name) VALUES(@Shift,'{f.Org}','ALL','All days');
+            INSERT scheduling.ShiftRevisions(Id,OrganizationId,ShiftId,Name,EffectiveFrom,TimeZoneId,StartTime,EndTime,WorkingDaysMask,GraceMinutes,FullDayMinutes,HalfDayMinutes,OvertimeEligible,OptionalHolidayQuota,IsActive,CreatedByUserId)
+            VALUES(NEWID(),'{f.Org}',@Shift,'All days','2000-01-01','Asia/Kathmandu','09:00','17:00',127,0,480,240,0,0,1,'{f.Hr.Id}');
+            INSERT scheduling.EmployeeShiftAssignments(Id,OrganizationId,EmployeeId,ShiftId,EffectiveFrom,CreatedByUserId) VALUES(NEWID(),'{f.Org}','{f.Employee}',@Shift,'2000-01-01','{f.Hr.Id}');
+            INSERT attendance.AttendanceRecords(Id,OrganizationId,EmployeeId,WorkingDate,TimeZoneId,Completeness)
+            SELECT NEWID(),'{f.Org}','{f.Employee}',DATEADD(day,n.value,'{start:yyyy-MM-dd}'),'Asia/Kathmandu',CASE WHEN n.value=0 THEN 'Open' ELSE 'Complete' END
+            FROM GENERATE_SERIES(0,{monthDays - 1}) n WHERE n.value NOT IN (1,2,3,4);
+            """);
+        await f.ApprovedLeaveAsync("CL", start.AddDays(2), 2);
+        await f.ApprovedLeaveAsync("UL", start.AddDays(4), 1);
+
+        var balance = Assert.Single(await f.Leave.BalancesAsync(f.Staff, f.Employee, from.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture), default));
+        Assert.Equal((2m, 10m), (balance.Used, balance.Remaining));
+        Assert.Contains(balance.ByType, item => item.Name == "Unpaid Leave" && !item.IsPaid && item.Used == 1m);
+
+        var run = await f.Payroll.CreateRunAsync(f.Hr, new(Year, Month), default);
+        var line = Assert.Single(run.Lines);
+        Assert.Equal((monthDays - 3m, 2m, 1m), (line.PaidDays, line.AbsentDays, line.UnpaidLeaveDays));
+        Assert.Contains(line.Warnings, warning => warning.Contains("check-in but no check-out", StringComparison.Ordinal));
+        Assert.Contains(line.Warnings, warning => warning.Contains("unpaid leave", StringComparison.Ordinal));
+        Assert.Equal(decimal.Round(40_000m * (monthDays - 3) / monthDays, 2, MidpointRounding.AwayFromZero), line.EarnedBasic);
+
+        // An approved correction closes the session; recalculating pays that day.
+        await f.RunAsync($"UPDATE attendance.AttendanceRecords SET Completeness='Complete' WHERE OrganizationId='{f.Org}' AND WorkingDate='{start:yyyy-MM-dd}';");
+        run = await f.Payroll.RecalculateAsync(f.Hr, run.Run.Id, new(run.Run.Version), default);
+        Assert.Equal((monthDays - 2m, 1m), (run.Lines[0].PaidDays, run.Lines[0].AbsentDays));
+    }
+
+    [SqlServerFact]
+    [Trait("Category", "SqlServer")]
     public async Task Migration0017LetsSuperAdminAndAdminHrApprovePayrollButNotFinance()
     {
         var f = await Fixture.CreateAsync();
@@ -119,12 +191,14 @@ public sealed class PayrollApprovalTests
     {
         private readonly string connection;
         private readonly Guid org = Guid.NewGuid();
+        public Guid Org => org;
         public Guid Employee { get; } = Guid.NewGuid();
         public MeResponse Hr { get; }
         public MeResponse Admin { get; }
         public MeResponse Staff { get; }
         public MeResponse Outsider { get; }
         public PayrollService Payroll { get; }
+        public TestClock Clock { get; } = new();
         public SimpleLeaveService Leave { get; }
 
         private Fixture(string connection)
@@ -140,7 +214,7 @@ public sealed class PayrollApprovalTests
             var connections = new SqlConnectionFactory(config);
             var options = Options.Create(new AuthOptions { OrganizationId = org });
             var scheduling = new SchedulingService(connections, options, TimeProvider.System);
-            Payroll = new(connections, options, TimeProvider.System, scheduling);
+            Payroll = new(connections, options, Clock, scheduling);
             Leave = new(connections, options, TimeProvider.System, scheduling, new LeaveNotificationOutbox(TimeProvider.System));
         }
 
@@ -181,8 +255,8 @@ public sealed class PayrollApprovalTests
         public async Task ApprovedLeaveAsync(string typeCode, DateTime start, int days)
         {
             await ExecuteAsync("""
-                INSERT [leave].Types(Id,OrganizationId,Code,Name,IsActive,ExceedPolicy)
-                SELECT NEWID(),@Org,v.Code,v.Name,1,v.Policy FROM (VALUES('CL',N'Casual Leave','Block'),('SL',N'Sick Leave','Block'),('BL',N'Bereavement Leave','Warn')) v(Code,Name,Policy)
+                INSERT [leave].Types(Id,OrganizationId,Code,Name,IsActive,ExceedPolicy,IsPaid)
+                SELECT NEWID(),@Org,v.Code,v.Name,1,v.Policy,v.Paid FROM (VALUES('CL',N'Casual Leave','Block',1),('SL',N'Sick Leave','Block',1),('BL',N'Bereavement Leave','Warn',1),('UL',N'Unpaid Leave','Block',0)) v(Code,Name,Policy,Paid)
                 WHERE NOT EXISTS(SELECT 1 FROM [leave].Types t WHERE t.OrganizationId=@Org AND t.Code=v.Code);
                 INSERT [leave].SimpleRequests(Id,OrganizationId,EmployeeId,StartDate,EndDate,DayPart,RequestedDays,Reason,Status,WarningsJson,IdempotencyKey,PayloadHash,LeaveTypeId)
                 SELECT @Id,@Org,@Employee,@Start,DATEADD(day,@Days-1,@Start),'Full',@Days,'Test','Approved','[]',NEWID(),REPLICATE('a',64),t.Id
@@ -220,5 +294,12 @@ public sealed class PayrollApprovalTests
             args.Add("Org", org); args.Add("Employee", Employee); args.Add("Hr", Hr.Id); args.Add("Admin", Admin.Id); args.Add("Staff", Staff.Id);
             await c.ExecuteAsync(sql, args);
         }
+    }
+
+    /// <summary>System time unless a test sets <see cref="Now"/>.</summary>
+    private sealed class TestClock : TimeProvider
+    {
+        public DateTimeOffset? Now { get; set; }
+        public override DateTimeOffset GetUtcNow() => Now?.ToUniversalTime() ?? System.GetUtcNow();
     }
 }

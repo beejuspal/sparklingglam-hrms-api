@@ -9,8 +9,8 @@ using Microsoft.Data.SqlClient;
 namespace HRMS.Api.Features.Leave;
 
 /// <summary>
-/// Leave types (Casual, Sick, Bereavement) categorise requests. All types share one yearly allowance per BS fiscal year:
-/// balance = allowance minus approved working days of any type.
+/// Leave types (Casual, Sick, Bereavement) categorise requests. All paid types share one yearly allowance per BS fiscal year:
+/// balance = allowance minus approved working days of any paid type. Unpaid Leave is listed by type but never uses the pool.
 /// </summary>
 public sealed partial class SimpleLeaveService
 {
@@ -18,7 +18,7 @@ public sealed partial class SimpleLeaveService
     {
         var all = Can(me, "leave.manage");
         await using var c = await connections.OpenAsync(ct);
-        var rows = await c.QueryAsync<TypeRow>(Cmd("SELECT Id,Code,Name,ExceedPolicy,IsActive FROM [leave].Types WHERE OrganizationId=@Org AND (@All=1 OR IsActive=1) ORDER BY Name;", new { Org, All = all }, null, ct));
+        var rows = await c.QueryAsync<TypeRow>(Cmd("SELECT Id,Code,Name,ExceedPolicy,IsActive,IsPaid FROM [leave].Types WHERE OrganizationId=@Org AND (@All=1 OR IsActive=1) ORDER BY Name;", new { Org, All = all }, null, ct));
         return rows.Select(row => row.Item()).ToArray();
     }
 
@@ -68,17 +68,17 @@ public sealed partial class SimpleLeaveService
         var (from, to) = NepalFiscalYear.Range(fiscalYear);
         var allowance = await AllowanceRowAsync(c, tx, ct);
         var usage = (await c.QueryAsync<UsageRow>(Cmd("""
-            SELECT r.LeaveTypeId,t.Name TypeName,r.Status,SUM(COALESCE(d.WorkingUnits,d.RequestedUnits)) Units FROM [leave].SimpleRequestDays d
+            SELECT r.LeaveTypeId,t.Name TypeName,COALESCE(t.IsPaid,CAST(1 AS bit)) IsPaid,r.Status,SUM(COALESCE(d.WorkingUnits,d.RequestedUnits)) Units FROM [leave].SimpleRequestDays d
             JOIN [leave].SimpleRequests r ON r.OrganizationId=d.OrganizationId AND r.Id=d.RequestId
             LEFT JOIN [leave].Types t ON t.OrganizationId=r.OrganizationId AND t.Id=r.LeaveTypeId
             WHERE d.OrganizationId=@Org AND d.EmployeeId=@Employee AND r.Status IN ('Approved','Pending') AND d.BusinessDate BETWEEN @From AND @To
-            GROUP BY r.LeaveTypeId,t.Name,r.Status;
+            GROUP BY r.LeaveTypeId,t.Name,t.IsPaid,r.Status;
             """, new { Org, Employee = employee, From = from.ToDateTime(TimeOnly.MinValue), To = to.ToDateTime(TimeOnly.MinValue) }, tx, ct))).ToArray();
-        var used = usage.Where(row => row.Status == "Approved").Sum(row => row.Units);
-        var pending = usage.Where(row => row.Status == "Pending").Sum(row => row.Units);
-        var byType = usage.GroupBy(row => (row.LeaveTypeId, Name: row.TypeName ?? "Leave (no type)"))
+        var used = usage.Where(row => row.IsPaid && row.Status == "Approved").Sum(row => row.Units);
+        var pending = usage.Where(row => row.IsPaid && row.Status == "Pending").Sum(row => row.Units);
+        var byType = usage.GroupBy(row => (row.LeaveTypeId, Name: row.TypeName ?? "Leave (no type)", row.IsPaid))
             .Select(group => new LeaveTypeUsage(group.Key.LeaveTypeId, group.Key.Name,
-                group.Where(row => row.Status == "Approved").Sum(row => row.Units), group.Where(row => row.Status == "Pending").Sum(row => row.Units)))
+                group.Where(row => row.Status == "Approved").Sum(row => row.Units), group.Where(row => row.Status == "Pending").Sum(row => row.Units), group.Key.IsPaid))
             .OrderBy(item => item.Name, StringComparer.Ordinal).ToArray();
         return new(fiscalYear, NepalFiscalYear.Label(fiscalYear), allowance.YearlyDays, used, pending, allowance.YearlyDays - used, byType);
     }
@@ -90,7 +90,7 @@ public sealed partial class SimpleLeaveService
     private const decimal DefaultYearlyDays = 12m;
 
     private Task<TypeRow?> TypeAsync(SqlConnection c, DbTransaction? tx, Guid id, CancellationToken ct) =>
-        c.QuerySingleOrDefaultAsync<TypeRow>(Cmd("SELECT Id,Code,Name,ExceedPolicy,IsActive FROM [leave].Types WHERE OrganizationId=@Org AND Id=@Id;", new { Org, Id = id }, tx, ct));
+        c.QuerySingleOrDefaultAsync<TypeRow>(Cmd("SELECT Id,Code,Name,ExceedPolicy,IsActive,IsPaid FROM [leave].Types WHERE OrganizationId=@Org AND Id=@Id;", new { Org, Id = id }, tx, ct));
 
     private sealed class TypeRow
     {
@@ -99,7 +99,8 @@ public sealed partial class SimpleLeaveService
         public string Name { get; set; } = "";
         public string ExceedPolicy { get; set; } = "Block";
         public bool IsActive { get; set; }
-        public LeaveTypeItem Item() => new(Id, Code, Name, ExceedPolicy, IsActive);
+        public bool IsPaid { get; set; } = true;
+        public LeaveTypeItem Item() => new(Id, Code, Name, ExceedPolicy, IsActive, IsPaid);
     }
 
     private sealed class AllowanceRow
@@ -113,6 +114,7 @@ public sealed partial class SimpleLeaveService
     {
         public Guid? LeaveTypeId { get; set; }
         public string? TypeName { get; set; }
+        public bool IsPaid { get; set; }
         public string Status { get; set; } = "";
         public decimal Units { get; set; }
     }
