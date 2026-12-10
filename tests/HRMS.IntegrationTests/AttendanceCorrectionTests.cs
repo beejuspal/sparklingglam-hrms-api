@@ -335,7 +335,7 @@ public sealed class AttendanceCorrectionTests
         using var stillOpen = await ctx.Data.Browser.PostAsync(Route, input);
         Assert.Equal(HttpStatusCode.Conflict, stillOpen.StatusCode);
 
-        clock.Set(new DateTimeOffset(today.AddHours(11).AddMinutes(21), TimeSpan.Zero)); // 17:06 Nepal, past the 5-minute grace
+        clock.Set(new DateTimeOffset(today.AddHours(12).AddMinutes(16), TimeSpan.Zero)); // 18:01 Nepal, past the 60-minute grace
         using var missed = await ctx.Data.Browser.PostAsync("/api/v1/attendance/check-out", new { }, Guid.NewGuid().ToString());
         Assert.Equal(HttpStatusCode.Conflict, missed.StatusCode);
         Assert.Contains("checkout_missed", await missed.Content.ReadAsStringAsync(), StringComparison.Ordinal);
@@ -364,7 +364,7 @@ public sealed class AttendanceCorrectionTests
         clock.Set(clock.GetUtcNow().AddHours(2));
         var departure = clock.GetUtcNow().UtcDateTime;
         var request = await CreateAsync(ctx, new(attendance.WorkingDate, Assert.Single(attendance.Sessions).Id, "EarlyCheckOut", null, null, "Family emergency."));
-        clock.Set(new DateTimeOffset(today.AddHours(12), TimeSpan.Zero)); // after 17:05 Nepal
+        clock.Set(new DateTimeOffset(today.AddHours(12).AddMinutes(30), TimeSpan.Zero)); // 18:15 Nepal, after the 18:00 deadline
         using var currentResponse = await ctx.Data.Browser.GetAsync("/api/v1/attendance/current");
         Assert.Equal("MissedCheckOut", (await currentResponse.Content.ReadFromJsonAsync<AttendanceCurrent>())!.Record!.Completeness);
         await ActionAsync(ctx.Approver, request.Id, "approve", new CorrectionDecision(request.Version));

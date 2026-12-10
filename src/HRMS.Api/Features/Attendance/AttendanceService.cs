@@ -18,7 +18,7 @@ public sealed class BasicAttendanceOptions
     public string OfficeStartTime { get; set; } = "";
     public string OfficeEndTime { get; set; } = "";
     /// <summary>Minutes after the day's end time during which self-service check-out is still accepted; after that the day counts as absent.</summary>
-    public int CheckOutGraceMinutes { get; set; } = 5;
+    public int CheckOutGraceMinutes { get; set; } = 60;
     public bool IsValid() => CheckOutGraceMinutes is >= 0 and <= 720 && TimeOnly.TryParseExact(OfficeStartTime, "HH:mm", CultureInfo.InvariantCulture, DateTimeStyles.None, out var start)
         && TimeOnly.TryParseExact(OfficeEndTime, "HH:mm", CultureInfo.InvariantCulture, DateTimeStyles.None, out var end) && start < end;
     public DateTime StartUtc(DateTime workingDate, string zone) => BoundaryUtc(workingDate, zone, OfficeStartTime);
