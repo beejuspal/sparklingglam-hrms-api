@@ -243,13 +243,60 @@ public sealed class BasicAttendanceTests
         Assert.Equal("Attendance Employee", emptyPage.Employee.FullName);
     }
 
-    private static async Task<AuthFixture> FixtureAsync(AttendanceClock time)
+    [SqlServerFact]
+    [Trait("Category", "SqlServer")]
+    public async Task NoCheckOutByEndTimePlusGraceMarksTheDayAbsentAndFreesTheNextDay()
+    {
+        var time = new AttendanceClock(); time.Advance(TimeSpan.FromHours(-4)); // 13:00 Nepal; the clock's default is the 17:00 end time
+        await using var f = await FixtureAsync(time, grace: 5);
+        var opened = await ActionAsync(f.Browser, "/check-in");
+        var end = opened.Sessions[0].CheckInAtUtc.AddHours(4);
+        time.Advance(TimeSpan.FromHours(4).Add(TimeSpan.FromMinutes(5))); // exactly 17:05: still allowed
+        using (var atDeadline = await f.Browser.GetAsync(Base + "/current"))
+        {
+            var state = (await atDeadline.Content.ReadFromJsonAsync<AttendanceCurrent>())!;
+            Assert.True(state.CanCheckOut); Assert.Equal("17:05", state.CheckOutDeadlineTime);
+        }
+        time.Advance(TimeSpan.FromSeconds(1));
+        using (var late = await f.Browser.PostAsync(Base + "/check-out", new { }, Guid.NewGuid().ToString()))
+        {
+            Assert.Equal(HttpStatusCode.Conflict, late.StatusCode);
+            Assert.Contains("checkout_missed", await late.Content.ReadAsStringAsync(), StringComparison.Ordinal);
+        }
+        using (var history = await f.Browser.GetAsync($"{Base}/me?from={opened.WorkingDate}&to={opened.WorkingDate}"))
+        {
+            var day = Assert.Single((await history.Content.ReadFromJsonAsync<AttendancePage>())!.Items);
+            Assert.Equal("MissedCheckOut", day.Completeness); Assert.Equal(0, day.WorkedSeconds);
+            Assert.Null(day.Sessions[0].CheckOutAtUtc); Assert.Equal(end.AddMinutes(5), day.Sessions[0].MissedCheckOutAtUtc);
+        }
+        using (var sameDay = await f.Browser.PostAsync(Base + "/check-in", new { }, Guid.NewGuid().ToString()))
+            Assert.Equal(HttpStatusCode.Conflict, sameDay.StatusCode);
+        time.Advance(TimeSpan.FromHours(20)); // next day 13:00
+        var next = await ActionAsync(f.Browser, "/check-in");
+        Assert.NotEqual(opened.WorkingDate, next.WorkingDate);
+        time.Advance(TimeSpan.FromHours(4).Subtract(TimeSpan.FromMinutes(5))); // next day 17:00:01
+        Assert.Equal("Complete", (await ActionAsync(f.Browser, "/check-out")).Completeness);
+    }
+
+    [SqlServerFact]
+    [Trait("Category", "SqlServer")]
+    public async Task CheckInClosesWithTheCheckOutDeadline()
+    {
+        var time = new AttendanceClock(); time.Advance(TimeSpan.FromMinutes(5).Add(TimeSpan.FromSeconds(1))); // 17:05:01 Nepal
+        await using var f = await FixtureAsync(time, grace: 5);
+        using var late = await f.Browser.PostAsync(Base + "/check-in", new { }, Guid.NewGuid().ToString());
+        Assert.Equal(HttpStatusCode.Conflict, late.StatusCode);
+        using var current = await f.Browser.GetAsync(Base + "/current");
+        Assert.False((await current.Content.ReadFromJsonAsync<AttendanceCurrent>())!.CanCheckIn);
+    }
+
+    private static async Task<AuthFixture> FixtureAsync(AttendanceClock time, int grace = 720)
     {
         var f = await AuthFixture.CreateAsync(services =>
         {
             services.AddScoped<AttendanceService>(provider => new(provider.GetRequiredService<SqlConnectionFactory>(),
                 provider.GetRequiredService<IOptions<AuthOptions>>(), time, provider.GetRequiredService<AttendanceScheduleResolver>()));
-            services.Configure<BasicAttendanceOptions>(options => { options.OfficeStartTime = "09:00"; options.OfficeEndTime = "17:00"; });
+            services.Configure<BasicAttendanceOptions>(options => { options.OfficeStartTime = "09:00"; options.OfficeEndTime = "17:00"; options.CheckOutGraceMinutes = grace; });
         });
         await f.ExecuteAsync("""
             DECLARE @Employee uniqueidentifier=NEWID();

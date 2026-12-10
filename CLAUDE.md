@@ -32,7 +32,7 @@ SQL integration tests need `. .\scripts\Use-LocalAuthentication.ps1 -Database Te
 - Mutations: explicit short transactions, rowversion checks (`If-Match`-style version strings), idempotency keys on retryable creates, history/audit rows in the same transaction.
 - Errors: ProblemDetails with a stable code. 403 forbidden, 404 missing or concealed, 409 conflict.
 - Never log secrets, OTPs, tokens, connection strings or salary values.
-- Migrations are immutable once applied. Add a new numbered script; never edit an old one. 0014 drops the unused 0010/0011 leave-accounting tables only when they are empty; 0019 drops the last two ([leave].History, [leave].Requests). 0020 adds `[leave].Types.IsPaid` (Unpaid Leave) and `payroll.RunLines.UnpaidLeaveDays`.
+- Migrations are immutable once applied. Add a new numbered script; never edit an old one. 0014 drops the unused 0010/0011 leave-accounting tables only when they are empty; 0019 drops the last two ([leave].History, [leave].Requests). 0020 adds `[leave].Types.IsPaid` (Unpaid Leave) and `payroll.RunLines.UnpaidLeaveDays`. 0021 adds `attendance.AttendanceSessions.MissedCheckOutAtUtc` (missed check-out = absent).
 - Config: public settings in `src/HRMS.Api/appsettings.json`; secrets in .NET User Secrets shared by API and Worker. Never print User Secrets.
 
 ## Database

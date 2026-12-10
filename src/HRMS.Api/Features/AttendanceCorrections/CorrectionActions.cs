@@ -1,5 +1,6 @@
 using System.Text.Json;
 using Dapper;
+using HRMS.Api.Features.Attendance;
 using HRMS.Api.Features.Authentication;
 using HRMS.Api.Features.People;
 using HRMS.Infrastructure.Payroll;
@@ -22,6 +23,7 @@ public sealed partial class CorrectionService
         var proposed = Proposal(row.Type, row.SessionId, row.Type == "EarlyCheckOut" ? Instant(input.RequestedInUtc) : Instant(input.RequestedInUtc) ?? row.RequestedInUtc,
             row.Type == "EarlyCheckOut" ? Instant(input.RequestedOutUtc) : Instant(input.RequestedOutUtc) ?? row.RequestedOutUtc, snapshot.Session);
         if (row.Type == "EarlyCheckOut") proposed = (proposed.Start, Now);
+        if (row.Type == "MissingCheckOut") proposed = (proposed.Start, MissedCheckOutEnd(row.WorkingDate, snapshot.Record!, snapshot.Session!));
         var schedule = snapshot.Record is null ? await schedules.ForDateAsync(c, tx, row.EmployeeId, row.WorkingDate, employee.TimeZoneId, ct) : null;
         var workingZone = snapshot.Record?.TimeZoneId ?? schedule!.TimeZoneId;
         ValidatePeriod(employee, row.WorkingDate, proposed.Start, proposed.End, workingZone: workingZone, scheduledEndUtc: snapshot.Record?.ScheduledEndUtc ?? schedule?.EndUtc);
@@ -118,7 +120,11 @@ public sealed partial class CorrectionService
             var schedule = snapshot.Record is null ? await schedules.ForDateAsync(c, tx, row.EmployeeId, row.WorkingDate, employee.TimeZoneId, ct) : null;
             ValidatePeriod(employee, row.WorkingDate, row.RequestedInUtc, row.RequestedOutUtc, requireActive: false, enforceSubmissionDeadline: false, workingZone: snapshot.Record?.TimeZoneId ?? schedule!.TimeZoneId, scheduledEndUtc: snapshot.Record?.ScheduledEndUtc ?? schedule?.EndUtc);
             ValidateEarlyCheckout(row.Type, row.WorkingDate, employee, snapshot.Session, snapshot.Record);
-            if (snapshot.Record?.Id != row.OriginalRecordId || !Same(snapshot.Record?.Version, row.OriginalRecordVersion) || !Same(snapshot.Session?.Version, row.OriginalSessionVersion))
+            // Closing a session as a missed check-out changes its version but not its times, so a proposal
+            // made against the same attendance values (for example a pending early checkout) stays valid.
+            var unchanged = (Same(snapshot.Record?.Version, row.OriginalRecordVersion) && Same(snapshot.Session?.Version, row.OriginalSessionVersion)) ||
+                (snapshot.Session?.MissedCheckOutAtUtc is not null && snapshot.Json == row.OriginalValuesJson);
+            if (snapshot.Record?.Id != row.OriginalRecordId || !unchanged)
                 throw PeopleFailure.Conflict("Attendance changed after this proposal. Request more information so the employee can review and revise against the current record.");
             await ValidateWindowAsync(c, tx, row.EmployeeId, row.SessionId, row.RequestedInUtc, row.RequestedOutUtc, ct);
             var record = snapshot.Record?.Id ?? Guid.NewGuid(); var session = row.SessionId ?? Guid.NewGuid();
@@ -132,7 +138,7 @@ public sealed partial class CorrectionService
             if (row.SessionId.HasValue)
             {
                 await c.ExecuteAsync(Cmd("""
-                    UPDATE attendance.AttendanceSessions SET CheckInAtUtc=@Start,CheckOutAtUtc=@End,Source='Correction',ApprovedSourceRequestId=@Request
+                    UPDATE attendance.AttendanceSessions SET CheckInAtUtc=@Start,CheckOutAtUtc=@End,MissedCheckOutAtUtc=CASE WHEN @End IS NULL THEN MissedCheckOutAtUtc END,Source='Correction',ApprovedSourceRequestId=@Request
                     WHERE OrganizationId=@Org AND Id=@Session AND EmployeeId=@Employee;
                     UPDATE attendance.AttendanceBreaks SET EndAtUtc=@End WHERE OrganizationId=@Org AND AttendanceSessionId=@Session AND EndAtUtc IS NULL AND @End IS NOT NULL;
                     """, new { Org, Session = session, Employee = row.EmployeeId, Start = row.RequestedInUtc, End = row.RequestedOutUtc, Request = id }, tx, ct));
@@ -142,8 +148,8 @@ public sealed partial class CorrectionService
                     INSERT attendance.AttendanceSessions(Id,OrganizationId,AttendanceRecordId,EmployeeId,CheckInAtUtc,CheckOutAtUtc,Source,ApprovedSourceRequestId)
                     VALUES(@Session,@Org,@Record,@Employee,@Start,@End,'Correction',@Request);
                     """, new { Org, Session = session, Record = record, Employee = row.EmployeeId, Start = row.RequestedInUtc, End = row.RequestedOutUtc, Request = id }, tx, ct));
-            await c.ExecuteAsync(Cmd("""
-                UPDATE attendance.AttendanceRecords SET Completeness=CASE WHEN EXISTS(SELECT 1 FROM attendance.AttendanceSessions s WHERE s.OrganizationId=@Org AND s.AttendanceRecordId=@Record AND s.CheckOutAtUtc IS NULL) THEN 'Open' ELSE 'Complete' END,
+            await c.ExecuteAsync(Cmd($"""
+                UPDATE attendance.AttendanceRecords SET Completeness={AttendanceScheduleResolver.CompletenessSql},
                     UpdatedAtUtc=@Now WHERE OrganizationId=@Org AND Id=@Record;
                 INSERT attendance.AttendanceAuditLogs(Id,OrganizationId,EmployeeId,ActorUserId,Action,AttendanceRecordId,CreatedAtUtc)
                     VALUES(NEWID(),@Org,@Employee,@Actor,'CorrectionApproved',@Record,@Now);

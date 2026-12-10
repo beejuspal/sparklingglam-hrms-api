@@ -320,6 +320,58 @@ public sealed class AttendanceCorrectionTests
         Assert.Equal(submitted, await ctx.Data.ScalarAsync<DateTime>("SELECT CheckOutAtUtc FROM attendance.AttendanceSessions WHERE OrganizationId=@Org AND AttendanceRecordId=@Record;", new { Record = attendance.Id }));
     }
 
+    [SqlServerFact]
+    [Trait("Category", "SqlServer")]
+    public async Task MissedCheckOutCorrectionRecordsTheWorkingDayEndTime()
+    {
+        var today = DateTime.UtcNow.Date;
+        var clock = new MutableClock(new DateTimeOffset(today.AddHours(4), TimeSpan.Zero)); // 09:45 Nepal; office 09:00-17:00 (11:15 UTC)
+        await using var ctx = await Context.CreateAsync(clock);
+        using var opened = await ctx.Data.Browser.PostAsync("/api/v1/attendance/check-in", new { }, Guid.NewGuid().ToString());
+        var attendance = (await opened.Content.ReadFromJsonAsync<AttendanceItem>())!;
+        var session = Assert.Single(attendance.Sessions);
+        var input = new CorrectionInput(attendance.WorkingDate, session.Id, "MissingCheckOut", null, Iso(today.AddHours(13)), "I forgot to check out.");
+        clock.Set(clock.GetUtcNow().AddMinutes(1));
+        using var stillOpen = await ctx.Data.Browser.PostAsync(Route, input);
+        Assert.Equal(HttpStatusCode.Conflict, stillOpen.StatusCode);
+
+        clock.Set(new DateTimeOffset(today.AddHours(11).AddMinutes(21), TimeSpan.Zero)); // 17:06 Nepal, past the 5-minute grace
+        using var missed = await ctx.Data.Browser.PostAsync("/api/v1/attendance/check-out", new { }, Guid.NewGuid().ToString());
+        Assert.Equal(HttpStatusCode.Conflict, missed.StatusCode);
+        Assert.Contains("checkout_missed", await missed.Content.ReadAsStringAsync(), StringComparison.Ordinal);
+        using var currentResponse = await ctx.Data.Browser.GetAsync("/api/v1/attendance/current");
+        var current = (await currentResponse.Content.ReadFromJsonAsync<AttendanceCurrent>())!;
+        Assert.Null(current.OpenSessionId); Assert.False(current.CanCheckOut); Assert.False(current.CanCheckIn);
+        Assert.Equal("MissedCheckOut", current.Record!.Completeness); Assert.Equal(0, current.Record.WorkedSeconds);
+
+        var request = await CreateAsync(ctx, input);
+        Assert.Equal(today.AddHours(11).AddMinutes(15), request.RequestedOutUtc); // the day's end time, not the client's value
+        await ActionAsync(ctx.Approver, request.Id, "approve", new CorrectionDecision(request.Version));
+        Assert.Equal(today.AddHours(11).AddMinutes(15), await ctx.Data.ScalarAsync<DateTime>("SELECT CheckOutAtUtc FROM attendance.AttendanceSessions WHERE OrganizationId=@Org AND Id=@Id;", new { Id = session.Id }));
+        Assert.Equal(0, await ctx.Data.ScalarAsync<int>("SELECT COUNT(*) FROM attendance.AttendanceSessions WHERE OrganizationId=@Org AND MissedCheckOutAtUtc IS NOT NULL;"));
+        Assert.Equal("Complete", await ctx.Data.ScalarAsync<string>("SELECT Completeness FROM attendance.AttendanceRecords WHERE OrganizationId=@Org AND Id=@Id;", new { attendance.Id }));
+    }
+
+    [SqlServerFact]
+    [Trait("Category", "SqlServer")]
+    public async Task PendingEarlyCheckoutStaysApprovableAfterTheDayIsMarkedMissed()
+    {
+        var today = DateTime.UtcNow.Date;
+        var clock = new MutableClock(new DateTimeOffset(today.AddHours(4), TimeSpan.Zero));
+        await using var ctx = await Context.CreateAsync(clock);
+        using var opened = await ctx.Data.Browser.PostAsync("/api/v1/attendance/check-in", new { }, Guid.NewGuid().ToString());
+        var attendance = (await opened.Content.ReadFromJsonAsync<AttendanceItem>())!;
+        clock.Set(clock.GetUtcNow().AddHours(2));
+        var departure = clock.GetUtcNow().UtcDateTime;
+        var request = await CreateAsync(ctx, new(attendance.WorkingDate, Assert.Single(attendance.Sessions).Id, "EarlyCheckOut", null, null, "Family emergency."));
+        clock.Set(new DateTimeOffset(today.AddHours(12), TimeSpan.Zero)); // after 17:05 Nepal
+        using var currentResponse = await ctx.Data.Browser.GetAsync("/api/v1/attendance/current");
+        Assert.Equal("MissedCheckOut", (await currentResponse.Content.ReadFromJsonAsync<AttendanceCurrent>())!.Record!.Completeness);
+        await ActionAsync(ctx.Approver, request.Id, "approve", new CorrectionDecision(request.Version));
+        Assert.Equal(departure, await ctx.Data.ScalarAsync<DateTime>("SELECT CheckOutAtUtc FROM attendance.AttendanceSessions WHERE OrganizationId=@Org AND AttendanceRecordId=@Record;", new { Record = attendance.Id }));
+        Assert.Equal("Complete", await ctx.Data.ScalarAsync<string>("SELECT Completeness FROM attendance.AttendanceRecords WHERE OrganizationId=@Org AND Id=@Id;", new { attendance.Id }));
+    }
+
     private sealed class MutableClock(DateTimeOffset now) : TimeProvider
     {
         private DateTimeOffset current = now;

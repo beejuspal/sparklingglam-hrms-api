@@ -19,7 +19,7 @@ public sealed class AttendanceShiftIntegrationTests
         {
             for (var index = 0; index < 6; index++)
             {
-                var time = new Clock(DateTime.UtcNow.Date.AddHours(12));
+                var time = new Clock(DateTime.UtcNow.Date.AddHours(11).AddMinutes(15)); // 17:00 Nepal: check-out opens, closes at 17:05
                 fixtures.Add((await Fixture(time), time));
             }
             for (var day = 0; day < 3; day++)

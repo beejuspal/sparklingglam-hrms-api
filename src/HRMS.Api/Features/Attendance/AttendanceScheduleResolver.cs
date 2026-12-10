@@ -1,4 +1,5 @@
 using System.Data.Common;
+using Dapper;
 using HRMS.Api.Features.People;
 using HRMS.Api.Features.Scheduling;
 using HRMS.Infrastructure.Scheduling;
@@ -59,6 +60,40 @@ public sealed class AttendanceScheduleResolver(SchedulingService scheduling, IOp
         return new(date, record.TimeZoneId, record.ShiftRevisionId, record.ShiftName,
             localStart.ToString("HH:mm"), localEnd.ToString("HH:mm"), DateTime.SpecifyKind(start, DateTimeKind.Utc), DateTime.SpecifyKind(end, DateTimeKind.Utc));
     }
+
+    /// <summary>Self-service check-out closes this long after the working day's end time.</summary>
+    public TimeSpan CheckOutGrace => TimeSpan.FromMinutes(fallback.Value.CheckOutGraceMinutes);
+
+    /// <summary>Record completeness: Open while a session awaits check-out, MissedCheckOut once a session passed its check-out deadline unresolved.</summary>
+    public const string CompletenessSql = """
+        CASE WHEN EXISTS(SELECT 1 FROM attendance.AttendanceSessions s WHERE s.OrganizationId=@Org AND s.AttendanceRecordId=@Record AND s.CheckOutAtUtc IS NULL AND s.MissedCheckOutAtUtc IS NULL) THEN 'Open'
+             WHEN EXISTS(SELECT 1 FROM attendance.AttendanceSessions s WHERE s.OrganizationId=@Org AND s.AttendanceRecordId=@Record AND s.CheckOutAtUtc IS NULL) THEN 'MissedCheckOut'
+             ELSE 'Complete' END
+        """;
+
+    /// <summary>
+    /// Closes the employee's open session as a missed check-out once its working day's end time plus the
+    /// grace period has passed. The day then counts as absent until an attendance correction is approved.
+    /// Callers must hold the employee's attendance gate. Returns true when a session was marked.
+    /// </summary>
+    public async Task<bool> MarkMissedCheckOutAsync(SqlConnection connection, DbTransaction transaction, Guid organization, Guid employee, DateTime now, CancellationToken ct)
+    {
+        var open = await connection.QuerySingleOrDefaultAsync<OpenSession>(new CommandDefinition(
+            "SELECT Id,AttendanceRecordId FROM attendance.AttendanceSessions WHERE OrganizationId=@Org AND EmployeeId=@Employee AND CheckOutAtUtc IS NULL AND MissedCheckOutAtUtc IS NULL;",
+            new { Org = organization, Employee = employee }, transaction, commandTimeout: 15, cancellationToken: ct));
+        if (open is null) return false;
+        var record = await connection.QuerySingleAsync<AttendanceRecordRow>(new CommandDefinition(
+            "SELECT Id,EmployeeId,WorkingDate,TimeZoneId,ShiftRevisionId,ShiftName,ScheduledStartUtc,ScheduledEndUtc FROM attendance.AttendanceRecords WHERE OrganizationId=@Org AND Id=@Record;",
+            new { Org = organization, Record = open.AttendanceRecordId }, transaction, commandTimeout: 15, cancellationToken: ct));
+        var deadline = FromRecord(record).EndUtc + CheckOutGrace;
+        if (now <= deadline) return false;
+        await connection.ExecuteAsync(new CommandDefinition($"""
+            UPDATE attendance.AttendanceSessions SET MissedCheckOutAtUtc=@Deadline WHERE OrganizationId=@Org AND Id=@Session;
+            UPDATE attendance.AttendanceRecords SET Completeness={CompletenessSql},UpdatedAtUtc=@Now WHERE OrganizationId=@Org AND Id=@Record;
+            """, new { Org = organization, Session = open.Id, Record = open.AttendanceRecordId, Deadline = deadline, Now = now }, transaction, commandTimeout: 15, cancellationToken: ct));
+        return true;
+    }
+    private sealed class OpenSession { public Guid Id { get; set; } public Guid AttendanceRecordId { get; set; } }
 
     private static DateTime LocalDate(DateTime utc, string zone) => TimeZoneInfo.ConvertTimeFromUtc(DateTime.SpecifyKind(utc, DateTimeKind.Utc), TimeZoneInfo.FindSystemTimeZoneById(zone)).Date;
 }

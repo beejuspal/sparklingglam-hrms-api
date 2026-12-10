@@ -9,7 +9,7 @@ public static class AttendanceEndpoints
     public static IServiceCollection AddBasicAttendance(this IServiceCollection services, IConfiguration configuration)
     {
         services.AddOptions<BasicAttendanceOptions>().Bind(configuration.GetSection("Attendance"))
-            .Validate(options => options.IsValid(), "Configure same-day office hours in HH:mm format with start before end.").ValidateOnStart();
+            .Validate(options => options.IsValid(), "Configure same-day office hours in HH:mm format with start before end and a check-out grace of 0 to 720 minutes.").ValidateOnStart();
         return services.AddScoped<AttendanceScheduleResolver>().AddScoped<AttendanceService>();
     }
 

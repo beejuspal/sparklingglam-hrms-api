@@ -65,6 +65,7 @@ public sealed partial class CorrectionService(SqlConnectionFactory connections, 
         var employee = await c.QuerySingleOrDefaultAsync<Guid?>(Cmd("SELECT EmployeeId FROM attendance.CorrectionRequests WHERE OrganizationId=@Org AND Id=@Id;", new { Org, Id = id }, tx, ct)) ?? throw PeopleFailure.Missing();
         await SchedulingGate.LockReadAsync(c, tx, Org, ct);
         await AttendanceGate.LockAsync(c, tx, Org, employee, ct);
+        await schedules.MarkMissedCheckOutAsync(c, tx, Org, employee, Now, ct);
         return await FindAsync(c, id, tx, ct) ?? throw PeopleFailure.Missing();
     }
     private async Task<EmployeeState> EmployeeAsync(SqlConnection c, DbTransaction? tx, Guid employee, CancellationToken ct)
@@ -96,11 +97,11 @@ public sealed partial class CorrectionService(SqlConnectionFactory connections, 
     }
     private async Task<AttendanceSnapshot> SnapshotAsync(SqlConnection c, DbTransaction tx, Guid employee, DateTime date, Guid? session, CancellationToken ct)
     {
-        var record = await c.QuerySingleOrDefaultAsync<RecordState>(Cmd("SELECT Id,Version,TimeZoneId,ScheduledEndUtc FROM attendance.AttendanceRecords WHERE OrganizationId=@Org AND EmployeeId=@Employee AND WorkingDate=@Date;", new { Org, Employee = employee, Date = date }, tx, ct));
+        var record = await c.QuerySingleOrDefaultAsync<RecordState>(Cmd("SELECT Id,Version,TimeZoneId,ScheduledStartUtc,ScheduledEndUtc FROM attendance.AttendanceRecords WHERE OrganizationId=@Org AND EmployeeId=@Employee AND WorkingDate=@Date;", new { Org, Employee = employee, Date = date }, tx, ct));
         SessionState? target = null;
         if (session.HasValue)
         {
-            target = await c.QuerySingleOrDefaultAsync<SessionState>(Cmd("SELECT Id,AttendanceRecordId,CheckInAtUtc,CheckOutAtUtc,Version FROM attendance.AttendanceSessions WHERE OrganizationId=@Org AND EmployeeId=@Employee AND Id=@Session;", new { Org, Employee = employee, Session = session }, tx, ct));
+            target = await c.QuerySingleOrDefaultAsync<SessionState>(Cmd("SELECT Id,AttendanceRecordId,CheckInAtUtc,CheckOutAtUtc,MissedCheckOutAtUtc,Version FROM attendance.AttendanceSessions WHERE OrganizationId=@Org AND EmployeeId=@Employee AND Id=@Session;", new { Org, Employee = employee, Session = session }, tx, ct));
             if (target is null || record is null || target.AttendanceRecordId != record.Id) throw PeopleFailure.Missing();
         }
         var breaks = target is null ? [] : (await c.QueryAsync<BreakSnapshot>(Cmd("SELECT Id,StartAtUtc,EndAtUtc FROM attendance.AttendanceBreaks WHERE OrganizationId=@Org AND AttendanceSessionId=@Session ORDER BY StartAtUtc,Id;", new { Org, Session = target.Id }, tx, ct))).ToArray();
@@ -125,7 +126,11 @@ public sealed partial class CorrectionService(SqlConnectionFactory connections, 
         }
         if (type == "MissingFullDay" && (sessionId.HasValue || !start.HasValue || !end.HasValue)) throw PeopleFailure.Invalid();
         if (type == "MissingCheckIn" && (sessionId.HasValue || !start.HasValue)) throw PeopleFailure.Invalid();
-        if (type == "MissingCheckOut" && (session is null || session.CheckOutAtUtc.HasValue || !end.HasValue)) throw PeopleFailure.Invalid();
+        // A missing check-out is only for a day closed as a missed check-out; approval records the day's end time.
+        if (type == "MissingCheckOut" && (session is null || session.CheckOutAtUtc.HasValue)) throw PeopleFailure.Invalid();
+        if (type == "MissingCheckOut" && session!.MissedCheckOutAtUtc is null)
+            throw PeopleFailure.Conflict("This session is still open for check-out. Check out yourself after the end time, or request early checkout.");
+        if (type == "MissingCheckOut") return (session!.CheckInAtUtc, null);
         if (type == "IncorrectCheckIn" && (session is null || !start.HasValue)) throw PeopleFailure.Invalid();
         if (type == "IncorrectCheckOut" && (session is null || !end.HasValue)) throw PeopleFailure.Invalid();
         return (start ?? session?.CheckInAtUtc ?? throw PeopleFailure.Invalid(), end ?? session?.CheckOutAtUtc);
@@ -134,7 +139,7 @@ public sealed partial class CorrectionService(SqlConnectionFactory connections, 
     {
         if (await c.ExecuteScalarAsync<int>(Cmd("""
             SELECT COUNT(*) FROM attendance.AttendanceSessions WHERE OrganizationId=@Org AND EmployeeId=@Employee
-            AND (@Session IS NULL OR Id<>@Session) AND (@End IS NULL OR CheckInAtUtc<@End) AND (CheckOutAtUtc IS NULL OR CheckOutAtUtc>@Start);
+            AND (@Session IS NULL OR Id<>@Session) AND (@End IS NULL OR CheckInAtUtc<@End) AND (COALESCE(CheckOutAtUtc,MissedCheckOutAtUtc) IS NULL OR COALESCE(CheckOutAtUtc,MissedCheckOutAtUtc)>@Start);
             """, new { Org, Employee = employee, Session = session, Start = start, End = end }, tx, ct)) != 0)
             throw PeopleFailure.Conflict("The requested session overlaps another attendance session.");
         if (session.HasValue && await c.ExecuteScalarAsync<int>(Cmd("""
@@ -199,9 +204,11 @@ public sealed partial class CorrectionService(SqlConnectionFactory connections, 
         if (!Can(me, "attendance.correction.create") || me.EmployeeId is not { } employee) throw new PeopleFailure("forbidden", 403, "A linked employee with correction permission is required.");
         var date = Date(input.WorkingDate); var reason = Text(input.Reason);
         await using var c = await connections.OpenAsync(ct); await using var tx = await c.BeginTransactionAsync(ct); await SchedulingGate.LockReadAsync(c, tx, Org, ct); await AttendanceGate.LockAsync(c, tx, Org, employee, ct);
+        await schedules.MarkMissedCheckOutAsync(c, tx, Org, employee, Now, ct);
         var profile = await EmployeeAsync(c, tx, employee, ct); var original = await SnapshotAsync(c, tx, employee, date, input.SessionId, ct);
         var proposed = Proposal(input.Type, input.SessionId, Instant(input.RequestedInUtc), Instant(input.RequestedOutUtc), original.Session);
         if (input.Type == "EarlyCheckOut") proposed = (proposed.Start, Now);
+        if (input.Type == "MissingCheckOut") proposed = (proposed.Start, MissedCheckOutEnd(date, original.Record!, original.Session!));
         ValidateEarlyCheckout(input.Type, date, profile, original.Session, original.Record);
         var schedule = original.Record is null ? await schedules.ForDateAsync(c, tx, employee, date, profile.TimeZoneId, ct) : null;
         var workingZone = original.Record?.TimeZoneId ?? schedule!.TimeZoneId;
@@ -217,6 +224,13 @@ public sealed partial class CorrectionService(SqlConnectionFactory connections, 
             """, new { Id = id, Org, Employee = employee, Date = date, Session = input.SessionId, input.Type, Issue = issue, Start = proposed.Start, End = proposed.End, Reason = reason, Approver = approver.ApproverUserId, Assignment = approver.Id, Record = original.Record?.Id, RecordVersion = original.Record?.Version, SessionVersion = original.Session?.Version, Original = original.Json }, tx, ct));
         var result = (await FindAsync(c, id, tx, ct))!;
         await HistoryAsync(c, tx, id, me.Id, "Submitted", null, null, result.Item(), ct); await tx.CommitAsync(ct); return result.Item();
+    }
+
+    /// <summary>An approved missing check-out records the working day's scheduled end time (or the missed deadline if check-in came after it).</summary>
+    private DateTime MissedCheckOutEnd(DateTime date, RecordState record, SessionState session)
+    {
+        var end = schedules.FromRecord(new AttendanceRecordRow { WorkingDate = date, TimeZoneId = record.TimeZoneId, ScheduledStartUtc = record.ScheduledStartUtc, ScheduledEndUtc = record.ScheduledEndUtc }).EndUtc;
+        return end > session.CheckInAtUtc ? end : session.MissedCheckOutAtUtc ?? end;
     }
 
     private void ValidateEarlyCheckout(string type, DateTime date, EmployeeState employee, SessionState? session, RecordState? record)
@@ -236,13 +250,14 @@ public sealed partial class CorrectionService(SqlConnectionFactory connections, 
         public DateTime? LeavingDate { get; set; }
         public string TimeZoneId { get; set; } = "";
     }
-    private sealed class RecordState { public Guid Id { get; set; } public byte[] Version { get; set; } = []; public string TimeZoneId { get; set; } = ""; public DateTime? ScheduledEndUtc { get; set; } }
+    private sealed class RecordState { public Guid Id { get; set; } public byte[] Version { get; set; } = []; public string TimeZoneId { get; set; } = ""; public DateTime? ScheduledStartUtc { get; set; } public DateTime? ScheduledEndUtc { get; set; } }
     private sealed class SessionState
     {
         public Guid Id { get; set; }
         public Guid AttendanceRecordId { get; set; }
         public DateTime CheckInAtUtc { get; set; }
         public DateTime? CheckOutAtUtc { get; set; }
+        public DateTime? MissedCheckOutAtUtc { get; set; }
         public byte[] Version { get; set; } = [];
     }
     private sealed record AttendanceSnapshot(RecordState? Record, SessionState? Session, string Json);

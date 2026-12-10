@@ -17,7 +17,9 @@ public sealed class BasicAttendanceOptions
 {
     public string OfficeStartTime { get; set; } = "";
     public string OfficeEndTime { get; set; } = "";
-    public bool IsValid() => TimeOnly.TryParseExact(OfficeStartTime, "HH:mm", CultureInfo.InvariantCulture, DateTimeStyles.None, out var start)
+    /// <summary>Minutes after the day's end time during which self-service check-out is still accepted; after that the day counts as absent.</summary>
+    public int CheckOutGraceMinutes { get; set; } = 5;
+    public bool IsValid() => CheckOutGraceMinutes is >= 0 and <= 720 && TimeOnly.TryParseExact(OfficeStartTime, "HH:mm", CultureInfo.InvariantCulture, DateTimeStyles.None, out var start)
         && TimeOnly.TryParseExact(OfficeEndTime, "HH:mm", CultureInfo.InvariantCulture, DateTimeStyles.None, out var end) && start < end;
     public DateTime StartUtc(DateTime workingDate, string zone) => BoundaryUtc(workingDate, zone, OfficeStartTime);
     public DateTime EndUtc(DateTime workingDate, string zone) => BoundaryUtc(workingDate, zone, OfficeEndTime);
@@ -48,6 +50,9 @@ public sealed class AttendanceService(SqlConnectionFactory connections, IOptions
         { throw PeopleFailure.Conflict("The organization timezone is unavailable. Ask an administrator to review it."); }
     }
 
+    private static string LocalTime(DateTime utc, string zone) =>
+        TimeZoneInfo.ConvertTimeFromUtc(Utc(utc), TimeZoneInfo.FindSystemTimeZoneById(zone)).ToString("HH:mm", CultureInfo.InvariantCulture);
+
     private async Task<string> ZoneAsync(SqlConnection c, DbTransaction? tx, CancellationToken ct) =>
         await c.QuerySingleAsync<string>(Cmd("SELECT TimeZoneId FROM org.Organizations WHERE Id=@Org;", new { Org }, tx, ct));
 
@@ -60,6 +65,7 @@ public sealed class AttendanceService(SqlConnectionFactory connections, IOptions
         await SchedulingGate.LockReadAsync(c, tx, Org, ct);
         await AttendanceGate.LockAsync(c, tx, Org, employee, ct);
         var now = Now; var zone = await ZoneAsync(c, tx, ct);
+        await schedules.MarkMissedCheckOutAsync(c, tx, Org, employee, now, ct);
         var active = await OpenSessionAsync(c, tx, employee, ct);
         AttendanceSchedule schedule; Guid? recordId;
         if (active is not null)
@@ -74,11 +80,13 @@ public sealed class AttendanceService(SqlConnectionFactory connections, IOptions
             recordId = await c.QuerySingleOrDefaultAsync<Guid?>(Cmd("SELECT Id FROM attendance.AttendanceRecords WHERE OrganizationId=@Org AND EmployeeId=@Employee AND WorkingDate=@Date;", new { Org, Employee = employee, Date = schedule.WorkingDate }, tx, ct));
         }
         var record = recordId.HasValue ? (await LoadAsync(c, tx, [recordId.Value], now, ct)).Single() : null;
-        var canCheckOut = active is not null && now >= schedule.EndUtc;
+        var deadline = schedule.EndUtc + schedules.CheckOutGrace;
+        var canCheckOut = active is not null && now >= schedule.EndUtc && now <= deadline;
         var request = active is null ? null : await c.QuerySingleOrDefaultAsync<AttendanceEarlyCheckoutRequest>(Cmd("SELECT TOP(1) Id,Status,RequestedOutUtc,Reason FROM attendance.CorrectionRequests WHERE OrganizationId=@Org AND EmployeeId=@Employee AND SessionId=@Session AND Type='EarlyCheckOut' ORDER BY CreatedAtUtc DESC,Id;", new { Org, Employee = employee, Session = active.Id }, tx, ct));
         await tx.CommitAsync(ct);
-        return new(record, active?.Id, active is null && (record is null || record.Sessions.Length == 0) && now >= schedule.StartUtc, canCheckOut,
-            schedule.StartTime, schedule.EndTime, request is null ? null : request with { RequestedOutUtc = Utc(request.RequestedOutUtc) }, DateText(schedule.WorkingDate), schedule.TimeZoneId, schedule.ShiftName);
+        return new(record, active?.Id, active is null && (record is null || record.Sessions.Length == 0) && now >= schedule.StartUtc && now <= deadline, canCheckOut,
+            schedule.StartTime, schedule.EndTime, request is null ? null : request with { RequestedOutUtc = Utc(request.RequestedOutUtc) }, DateText(schedule.WorkingDate), schedule.TimeZoneId, schedule.ShiftName,
+            LocalTime(deadline, schedule.TimeZoneId));
     }
 
     public async Task<AttendancePage> HistoryAsync(MeResponse me, Guid employee, string? fromText, string? toText, int page, int size, CancellationToken ct)
@@ -99,6 +107,7 @@ public sealed class AttendanceService(SqlConnectionFactory connections, IOptions
         // Without it, a record-first history read can deadlock with a session-first checkout.
         await SchedulingGate.LockReadAsync(c, tx, Org, ct);
         await AttendanceGate.LockAsync(c, tx, Org, employee, ct);
+        await schedules.MarkMissedCheckOutAsync(c, tx, Org, employee, Now, ct);
         var employeeSummary = await c.QuerySingleOrDefaultAsync<AttendanceEmployee>(Cmd("SELECT Id,EmployeeCode,FirstName+' '+LastName AS FullName,WorkEmail,Status FROM people.Employees WHERE OrganizationId=@Org AND Id=@Employee;", new { Org, Employee = employee }, tx, ct)) ?? throw PeopleFailure.Missing();
         var args = new { Org, Employee = employee, From = from, To = to, Skip = (page - 1) * size, Size = size };
         var total = await c.ExecuteScalarAsync<int>(Cmd("SELECT COUNT(*) FROM attendance.AttendanceRecords WHERE OrganizationId=@Org AND EmployeeId=@Employee AND WorkingDate BETWEEN @From AND @To;", args, tx, ct));
@@ -130,6 +139,7 @@ public sealed class AttendanceService(SqlConnectionFactory connections, IOptions
             var previous = JsonSerializer.Deserialize<AttendanceItem>(replay.ResponseJson, Json) ?? throw new InvalidOperationException("Stored attendance result is unavailable.");
             await tx.CommitAsync(ct); return previous;
         }
+        await schedules.MarkMissedCheckOutAsync(c, tx, Org, employee, now, ct);
         var active = await OpenSessionAsync(c, tx, employee, ct);
         Guid record;
         if (operation == "check-in")
@@ -141,6 +151,8 @@ public sealed class AttendanceService(SqlConnectionFactory connections, IOptions
             var date = schedule.WorkingDate;
             if (now < schedule.StartUtc)
                 throw PeopleFailure.Conflict("Check-in is available from the effective shift or office start time.");
+            if (now > schedule.EndUtc + schedules.CheckOutGrace)
+                throw PeopleFailure.Conflict("Check-in for this working day has closed. Request an attendance correction if you worked.");
             var existing = await c.QuerySingleOrDefaultAsync<Guid?>(Cmd("SELECT Id FROM attendance.AttendanceRecords WHERE OrganizationId=@Org AND EmployeeId=@Employee AND WorkingDate=@Date;", new { Org, Employee = employee, Date = date }, tx, ct));
             if (existing.HasValue && await c.ExecuteScalarAsync<int>(Cmd("SELECT COUNT(*) FROM attendance.AttendanceSessions WHERE OrganizationId=@Org AND AttendanceRecordId=@Record;", new { Org, Record = existing.Value }, tx, ct)) > 0)
                 throw PeopleFailure.Conflict("Attendance is already recorded for today. Another check-in after checkout is not allowed; request a correction if needed.");
@@ -151,7 +163,16 @@ public sealed class AttendanceService(SqlConnectionFactory connections, IOptions
         }
         else
         {
-            if (active is null) throw PeopleFailure.Conflict("You do not have an open attendance session.");
+            if (active is null)
+            {
+                var missed = await c.QuerySingleOrDefaultAsync<DateTime?>(Cmd("SELECT TOP(1) MissedCheckOutAtUtc FROM attendance.AttendanceSessions WHERE OrganizationId=@Org AND EmployeeId=@Employee ORDER BY CheckInAtUtc DESC,Id;", new { Org, Employee = employee }, tx, ct));
+                if (missed.HasValue)
+                {
+                    await tx.CommitAsync(ct); // keep the missed check-out mark
+                    throw new PeopleFailure("checkout_missed", 409, $"Check-out closed {schedules.CheckOutGrace.TotalMinutes:0} minutes after the end time, so this day is marked absent. Submit a missing check-out correction; if it is approved, check-out is recorded at the day's end time.");
+                }
+                throw PeopleFailure.Conflict("You do not have an open attendance session.");
+            }
             record = active.AttendanceRecordId;
             if (now <= active.CheckInAtUtc) throw PeopleFailure.Conflict("The server clock has not advanced beyond check-in. Try again shortly.");
             var day = await c.QuerySingleAsync<AttendanceRecordRow>(Cmd("SELECT WorkingDate,TimeZoneId,ShiftRevisionId,ShiftName,ScheduledStartUtc,ScheduledEndUtc FROM attendance.AttendanceRecords WHERE OrganizationId=@Org AND Id=@Record;", new { Org, Record = record }, tx, ct));
@@ -161,8 +182,8 @@ public sealed class AttendanceService(SqlConnectionFactory connections, IOptions
             await c.ExecuteAsync(Cmd("UPDATE attendance.AttendanceBreaks SET EndAtUtc=@Now WHERE OrganizationId=@Org AND AttendanceSessionId=@Session AND EndAtUtc IS NULL;", new { Org, Session = active.Id, Now = now }, tx, ct));
             await c.ExecuteAsync(Cmd("UPDATE attendance.AttendanceSessions SET CheckOutAtUtc=@Now WHERE OrganizationId=@Org AND Id=@Id;", new { Org, active.Id, Now = now }, tx, ct));
         }
-        await c.ExecuteAsync(Cmd("""
-            UPDATE attendance.AttendanceRecords SET Completeness=CASE WHEN EXISTS(SELECT 1 FROM attendance.AttendanceSessions s WHERE s.OrganizationId=@Org AND s.AttendanceRecordId=@Record AND s.CheckOutAtUtc IS NULL) THEN 'Open' ELSE 'Complete' END,UpdatedAtUtc=@Now WHERE OrganizationId=@Org AND Id=@Record;
+        await c.ExecuteAsync(Cmd($"""
+            UPDATE attendance.AttendanceRecords SET Completeness={AttendanceScheduleResolver.CompletenessSql},UpdatedAtUtc=@Now WHERE OrganizationId=@Org AND Id=@Record;
             INSERT attendance.AttendanceAuditLogs(Id,OrganizationId,EmployeeId,AttendanceRecordId,ActorUserId,Action) VALUES(NEWID(),@Org,@Employee,@Record,@User,@Action);
             """, new { Org, Record = record, Employee = employee, User = me.Id, Action = operation, Now = now }, tx, ct));
         var result = (await LoadAsync(c, tx, [record], now, ct)).Single();
@@ -171,26 +192,27 @@ public sealed class AttendanceService(SqlConnectionFactory connections, IOptions
     }
 
     private Task<AttendanceSessionRow?> OpenSessionAsync(SqlConnection c, DbTransaction tx, Guid employee, CancellationToken ct) =>
-        c.QuerySingleOrDefaultAsync<AttendanceSessionRow>(Cmd("SELECT Id,AttendanceRecordId,CheckInAtUtc,CheckOutAtUtc,Source,Version FROM attendance.AttendanceSessions WHERE OrganizationId=@Org AND EmployeeId=@Employee AND CheckOutAtUtc IS NULL;", new { Org, Employee = employee }, tx, ct));
+        c.QuerySingleOrDefaultAsync<AttendanceSessionRow>(Cmd("SELECT Id,AttendanceRecordId,CheckInAtUtc,CheckOutAtUtc,Source,Version FROM attendance.AttendanceSessions WHERE OrganizationId=@Org AND EmployeeId=@Employee AND CheckOutAtUtc IS NULL AND MissedCheckOutAtUtc IS NULL;", new { Org, Employee = employee }, tx, ct));
 
     private async Task<AttendanceItem[]> LoadAsync(SqlConnection c, DbTransaction tx, Guid[] ids, DateTime now, CancellationToken ct)
     {
         if (ids.Length == 0) return [];
         var records = (await c.QueryAsync<AttendanceRecordRow>(Cmd($"SELECT {RecordColumns} FROM attendance.AttendanceRecords WHERE OrganizationId=@Org AND Id IN @Ids;", new { Org, Ids = ids }, tx, ct))).ToArray();
-        var sessions = (await c.QueryAsync<AttendanceSessionRow>(Cmd("SELECT Id,AttendanceRecordId,CheckInAtUtc,CheckOutAtUtc,Source,Version FROM attendance.AttendanceSessions WHERE OrganizationId=@Org AND AttendanceRecordId IN @Ids ORDER BY CheckInAtUtc,Id;", new { Org, Ids = ids }, tx, ct))).ToArray();
+        var sessions = (await c.QueryAsync<AttendanceSessionRow>(Cmd("SELECT Id,AttendanceRecordId,CheckInAtUtc,CheckOutAtUtc,MissedCheckOutAtUtc,Source,Version FROM attendance.AttendanceSessions WHERE OrganizationId=@Org AND AttendanceRecordId IN @Ids ORDER BY CheckInAtUtc,Id;", new { Org, Ids = ids }, tx, ct))).ToArray();
         var sessionIds = sessions.Select(session => session.Id).ToArray();
         var breaks = sessionIds.Length == 0 ? [] : (await c.QueryAsync<AttendanceBreakRow>(Cmd("SELECT b.Id,b.AttendanceSessionId,b.StartAtUtc,b.EndAtUtc FROM attendance.AttendanceBreaks b JOIN attendance.AttendanceSessions s ON s.OrganizationId=b.OrganizationId AND s.Id=b.AttendanceSessionId WHERE b.OrganizationId=@Org AND s.AttendanceRecordId IN @Ids ORDER BY b.StartAtUtc,b.Id;", new { Org, Ids = ids }, tx, ct))).ToArray();
         return records.Select(record =>
         {
             var recordSessions = sessions.Where(session => session.AttendanceRecordId == record.Id).ToArray();
-            var recordBreaks = breaks.Where(item => recordSessions.Any(session => session.Id == item.AttendanceSessionId)).ToArray();
-            var grossTicks = recordSessions.Sum(session => Math.Max(0, (session.CheckOutAtUtc ?? now).Ticks - session.CheckInAtUtc.Ticks));
+            // A missed check-out counts no worked time: the day is absent until a correction sets the check-out.
+            var recordBreaks = breaks.Where(item => recordSessions.Any(session => session.Id == item.AttendanceSessionId && session.MissedCheckOutAtUtc is null)).ToArray();
+            var grossTicks = recordSessions.Where(session => session.MissedCheckOutAtUtc is null).Sum(session => Math.Max(0, (session.CheckOutAtUtc ?? now).Ticks - session.CheckInAtUtc.Ticks));
             var breakTicks = recordBreaks.Sum(item => Math.Max(0, (item.EndAtUtc ?? now).Ticks - item.StartAtUtc.Ticks));
             var net = Math.Max(0, grossTicks - breakTicks) / TimeSpan.TicksPerSecond;
             return new AttendanceItem(record.Id, record.EmployeeId, DateText(record.WorkingDate), record.TimeZoneId, record.Classification, record.Completeness,
                 net, breakTicks / TimeSpan.TicksPerSecond, Convert.ToBase64String(record.Version), recordSessions.Select(session => new AttendanceSessionItem(session.Id,
                     Utc(session.CheckInAtUtc), Utc(session.CheckOutAtUtc), session.Source, Convert.ToBase64String(session.Version),
-                    breaks.Where(item => item.AttendanceSessionId == session.Id).Select(item => new AttendanceBreakItem(item.Id, Utc(item.StartAtUtc), Utc(item.EndAtUtc))).ToArray())).ToArray());
+                    breaks.Where(item => item.AttendanceSessionId == session.Id).Select(item => new AttendanceBreakItem(item.Id, Utc(item.StartAtUtc), Utc(item.EndAtUtc))).ToArray(), Utc(session.MissedCheckOutAtUtc))).ToArray());
         }).ToArray();
     }
     private sealed class Eligibility
