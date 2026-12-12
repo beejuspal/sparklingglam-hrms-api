@@ -1,4 +1,5 @@
 using HRMS.Infrastructure.AuthDelivery;
+using HRMS.Infrastructure.CorrectionNotifications;
 using HRMS.Infrastructure.LeaveNotifications;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -6,10 +7,10 @@ using Microsoft.Extensions.Logging;
 namespace HRMS.Worker;
 
 /// <summary>
-/// One loop for all outgoing email. Sign-in codes always go first; a leave email is sent only when no code is waiting,
+/// One loop for all outgoing email. Sign-in codes always go first; leave and correction emails are sent only when no code is waiting,
 /// so business mail can never delay a login. A leave-side failure backs off without stopping code delivery.
 /// </summary>
-public sealed class EmailDeliveryWorker(AuthEmailDispatcher otp, LeaveEmailDispatcher leave, TimeProvider clock, ILogger<EmailDeliveryWorker> logger) : BackgroundService
+public sealed class EmailDeliveryWorker(AuthEmailDispatcher otp, LeaveEmailDispatcher leave, CorrectionEmailDispatcher corrections, TimeProvider clock, ILogger<EmailDeliveryWorker> logger) : BackgroundService
 {
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -30,12 +31,12 @@ public sealed class EmailDeliveryWorker(AuthEmailDispatcher otp, LeaveEmailDispa
             var sentLeave = false;
             if (clock.GetUtcNow() >= leavePausedUntil)
             {
-                try { sentLeave = await leave.DispatchOneAsync(stoppingToken); }
+                try { sentLeave = await leave.DispatchOneAsync(stoppingToken) || await corrections.DispatchOneAsync(stoppingToken); }
                 catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
                 catch (Exception)
                 {
                     // Never log a provider/SQL exception message, recipient, request reason or credentials.
-                    logger.LogWarning("Leave notification delivery unavailable; retrying later.");
+                    logger.LogWarning("Notification delivery unavailable; retrying later.");
                     leavePausedUntil = clock.GetUtcNow().AddSeconds(10);
                 }
             }

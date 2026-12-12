@@ -83,10 +83,11 @@ public sealed class AttendanceService(SqlConnectionFactory connections, IOptions
         var deadline = schedule.EndUtc + schedules.CheckOutGrace;
         var canCheckOut = active is not null && now >= schedule.EndUtc && now <= deadline;
         var request = active is null ? null : await c.QuerySingleOrDefaultAsync<AttendanceEarlyCheckoutRequest>(Cmd("SELECT TOP(1) Id,Status,RequestedOutUtc,Reason FROM attendance.CorrectionRequests WHERE OrganizationId=@Org AND EmployeeId=@Employee AND SessionId=@Session AND Type='EarlyCheckOut' ORDER BY CreatedAtUtc DESC,Id;", new { Org, Employee = employee, Session = active.Id }, tx, ct));
+        var weeklyOff = active is null && await schedules.IsWeeklyOffAsync(c, tx, employee, schedule.WorkingDate, ct);
         await tx.CommitAsync(ct);
-        return new(record, active?.Id, active is null && (record is null || record.Sessions.Length == 0) && now >= schedule.StartUtc && now <= deadline, canCheckOut,
+        return new(record, active?.Id, !weeklyOff && active is null && (record is null || record.Sessions.Length == 0) && now >= schedule.StartUtc && now <= deadline, canCheckOut,
             schedule.StartTime, schedule.EndTime, request is null ? null : request with { RequestedOutUtc = Utc(request.RequestedOutUtc) }, DateText(schedule.WorkingDate), schedule.TimeZoneId, schedule.ShiftName,
-            LocalTime(deadline, schedule.TimeZoneId));
+            LocalTime(deadline, schedule.TimeZoneId), weeklyOff);
     }
 
     public async Task<AttendancePage> HistoryAsync(MeResponse me, Guid employee, string? fromText, string? toText, int page, int size, CancellationToken ct)
@@ -149,6 +150,8 @@ public sealed class AttendanceService(SqlConnectionFactory connections, IOptions
             if (last >= now) throw PeopleFailure.Conflict("The server clock has not advanced beyond your last attendance event. Try again shortly.");
             var schedule = await schedules.ForCheckInAsync(c, tx, employee, now, eligibility.TimeZoneId, ct);
             var date = schedule.WorkingDate;
+            if (await schedules.IsWeeklyOffAsync(c, tx, employee, date, ct))
+                throw PeopleFailure.Conflict("Today is your weekly day off. You do not need to check in; the day is counted as present.");
             if (now < schedule.StartUtc)
                 throw PeopleFailure.Conflict("Check-in is available from the effective shift or office start time.");
             if (now > schedule.EndUtc + schedules.CheckOutGrace)

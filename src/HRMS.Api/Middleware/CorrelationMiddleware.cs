@@ -4,7 +4,7 @@ using Serilog.Context;
 
 namespace HRMS.Api.Middleware;
 
-public sealed class CorrelationMiddleware(RequestDelegate next)
+public sealed class CorrelationMiddleware(RequestDelegate next, IHostEnvironment environment)
 {
     private static readonly Counter<long> Requests = TelemetryExtensions.Meter.CreateCounter<long>("hrms.http.requests");
 
@@ -21,7 +21,10 @@ public sealed class CorrelationMiddleware(RequestDelegate next)
             context.Response.Headers.XFrameOptions = "DENY";
             context.Response.Headers.CacheControl = "no-store";
             context.Response.Headers["Referrer-Policy"] = "no-referrer";
-            context.Response.Headers.ContentSecurityPolicy = "default-src 'none'; frame-ancestors 'none'";
+            // The development-only Swagger test page needs its own scripts and styles; everything else stays locked down.
+            context.Response.Headers.ContentSecurityPolicy = environment.IsDevelopment() && context.Request.Path.StartsWithSegments("/swagger")
+                ? "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'"
+                : "default-src 'none'; frame-ancestors 'none'";
             return Task.CompletedTask;
         });
         using var activity = TelemetryExtensions.Activities.StartActivity("http.request");

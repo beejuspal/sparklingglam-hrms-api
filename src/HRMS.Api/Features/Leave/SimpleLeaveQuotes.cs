@@ -50,26 +50,18 @@ public sealed partial class SimpleLeaveService
     private async Task<Reviewer[]> ReviewersAsync(SqlConnection c, DbTransaction tx, Guid employee, Guid? owner, CancellationToken ct)
     {
         var rows = await c.QueryAsync<Reviewer>(Cmd("""
-            SELECT u.Id,CONVERT(bit,CASE WHEN EXISTS(SELECT 1 FROM people.EmployeeManagerAssignments m
-                WHERE m.OrganizationId=u.OrganizationId AND m.EmployeeId=@Employee AND m.ManagerEmployeeId=u.EmployeeId
-                AND m.EffectiveFrom<=@Today AND (m.EffectiveTo IS NULL OR m.EffectiveTo>@Today)) THEN 1 ELSE 0 END) IsManager
+            SELECT u.Id
             FROM auth.Users u JOIN org.Organizations o ON o.Id=u.OrganizationId AND o.Status='Active'
             WHERE u.OrganizationId=@Org AND u.Status='Active' AND u.IsEmploymentEligible=1
             AND u.Id<>COALESCE(@Owner,'00000000-0000-0000-0000-000000000000') AND (u.EmployeeId IS NULL OR u.EmployeeId<>@Employee)
             AND ((u.EmployeeId IS NULL AND u.AccountKind='Administrator') OR EXISTS(SELECT 1 FROM people.Employees e
                 WHERE e.OrganizationId=u.OrganizationId AND e.Id=u.EmployeeId AND e.UserId=u.Id AND e.Status='Active'
                 AND e.JoiningDate<=@Today AND (e.LeavingDate IS NULL OR e.LeavingDate>=@Today)))
-            AND EXISTS(SELECT 1 FROM auth.UserRoles ur JOIN auth.RolePermissions rp ON rp.OrganizationId=ur.OrganizationId AND rp.RoleId=ur.RoleId
-                JOIN auth.Permissions p ON p.Id=rp.PermissionId WHERE ur.OrganizationId=u.OrganizationId AND ur.UserId=u.Id AND p.Code='leave.request.approve')
-            AND (EXISTS(SELECT 1 FROM auth.UserRoles ur JOIN auth.RolePermissions rp ON rp.OrganizationId=ur.OrganizationId AND rp.RoleId=ur.RoleId
-                JOIN auth.Permissions p ON p.Id=rp.PermissionId WHERE ur.OrganizationId=u.OrganizationId AND ur.UserId=u.Id AND p.Code IN ('leave.read.all','leave.request.manage'))
-                OR (EXISTS(SELECT 1 FROM people.EmployeeManagerAssignments m WHERE m.OrganizationId=u.OrganizationId AND m.EmployeeId=@Employee
-                    AND m.ManagerEmployeeId=u.EmployeeId AND m.EffectiveFrom<=@Today AND (m.EffectiveTo IS NULL OR m.EffectiveTo>@Today))
-                AND EXISTS(SELECT 1 FROM auth.UserRoles ur JOIN auth.RolePermissions rp ON rp.OrganizationId=ur.OrganizationId AND rp.RoleId=ur.RoleId
-                    JOIN auth.Permissions p ON p.Id=rp.PermissionId WHERE ur.OrganizationId=u.OrganizationId AND ur.UserId=u.Id AND p.Code='leave.read.team')));
+            AND (SELECT COUNT(DISTINCT p.Code) FROM auth.UserRoles ur JOIN auth.RolePermissions rp ON rp.OrganizationId=ur.OrganizationId AND rp.RoleId=ur.RoleId
+                JOIN auth.Permissions p ON p.Id=rp.PermissionId WHERE ur.OrganizationId=u.OrganizationId AND ur.UserId=u.Id AND p.Code IN ('leave.request.approve','leave.request.manage'))=2;
             """, new { Org, Employee = employee, Owner = owner, Today = await TodayAsync(c, tx, ct) }, tx, ct));
-        return rows.OrderByDescending(row => row.IsManager).ThenBy(row => row.Id).ToArray();
+        return rows.OrderBy(row => row.Id).ToArray();
     }
     private sealed record ResolvedQuote(LeaveQuote Quote, string[] Snapshots, Reviewer[] Reviewers, bool BlockWhenExceeded);
-    private sealed class Reviewer { public Guid Id { get; set; } public bool IsManager { get; set; } }
+    private sealed class Reviewer { public Guid Id { get; set; } }
 }

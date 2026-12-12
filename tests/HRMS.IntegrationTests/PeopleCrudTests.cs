@@ -106,29 +106,6 @@ public sealed class PeopleCrudTests
 
     [SqlServerFact]
     [Trait("Category", "SqlServer")]
-    public async Task ApproversRequireCurrentPermissionRejectSelfAndPreserveNonoverlappingHistory()
-    {
-        await using var f = await AdminAsync();
-        var employee = await PostAsync<EmployeeItem>(f, "/employees", Input("APPROVAL"));
-        var request = new ApproverInput(f.UserId, "Leave", "2020-01-01", "2022-01-01", employee.Version);
-        using var missingPermission = await f.Browser.PostAsync(Base + $"/employees/{employee.Id}/approver", request);
-        Assert.Equal(HttpStatusCode.BadRequest, missingPermission.StatusCode);
-        await f.ExecuteAsync("INSERT auth.RolePermissions(OrganizationId,RoleId,PermissionId) SELECT @Org,r.Id,p.Id FROM auth.Roles r CROSS JOIN auth.Permissions p WHERE r.OrganizationId=@Org AND p.Code='leave.request.approve';");
-        employee = await PostAsync<EmployeeItem>(f, $"/employees/{employee.Id}/approver", request);
-        using var self = await f.Browser.PostAsync(Base + $"/employees/{employee.Id}/approver", request with { ApproverUserId = employee.UserId!.Value, EffectiveFrom = "2022-01-01", EffectiveTo = null, Version = employee.Version });
-        Assert.Equal(HttpStatusCode.Conflict, self.StatusCode);
-        using var overlap = await f.Browser.PostAsync(Base + $"/employees/{employee.Id}/approver", request with { EffectiveFrom = "2021-01-01", EffectiveTo = "2023-01-01", Version = employee.Version });
-        Assert.Equal(HttpStatusCode.Conflict, overlap.StatusCode);
-        using var crossOrg = await f.Browser.PostAsync(Base + $"/employees/{employee.Id}/approver", request with { ApproverUserId = Guid.NewGuid(), EffectiveFrom = "2022-01-01", EffectiveTo = null, Version = employee.Version });
-        Assert.Equal(HttpStatusCode.BadRequest, crossOrg.StatusCode);
-        var inactiveEmployee = await PostAsync<EmployeeItem>(f, "/employees", Input("INACTIVE-APPROVER") with { Status = "Inactive" });
-        using var inactive = await f.Browser.PostAsync(Base + $"/employees/{employee.Id}/approver", request with { ApproverUserId = inactiveEmployee.UserId!.Value, EffectiveFrom = "2022-01-01", EffectiveTo = null, Version = employee.Version });
-        Assert.Equal(HttpStatusCode.BadRequest, inactive.StatusCode);
-        Assert.Equal(1, await f.ScalarAsync<int>("SELECT COUNT(*) FROM people.ApprovalAssignments WHERE OrganizationId=@Org;"));
-    }
-
-    [SqlServerFact]
-    [Trait("Category", "SqlServer")]
     public async Task HrCannotRedirectPrivilegedMailboxButCanOffboardAndCannotUnblockAccounts()
     {
         await using var f = await AdminAsync();

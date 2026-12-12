@@ -21,7 +21,7 @@ public sealed record PayrollRunAction(string Version, string? Remarks = null);
 public sealed record FestivalInput(string Version, bool Include, decimal? Amount);
 public sealed record PayrollRunItem(Guid Id, int BsYear, int BsMonth, int FiscalYear, string FromDate, string ToDate, int MonthDays, string Status, string[] Warnings,
     int EmployeeCount, decimal TotalGross, decimal TotalNet, Guid CreatedByUserId, Guid? SubmittedByUserId, DateTime? SubmittedAtUtc,
-    Guid? ApprovedByUserId, DateTime? ApprovedAtUtc, DateTime CalculatedAtUtc, string Version, bool MonthEnded);
+    Guid? ApprovedByUserId, DateTime? ApprovedAtUtc, DateTime CalculatedAtUtc, string Version, bool MonthEnded, bool NeedsRecalculation);
 public sealed record PayrollLineItem(Guid Id, Guid EmployeeId, string EmployeeCode, string EmployeeName, decimal PaidDays, decimal AbsentDays, decimal BasicMonthly,
     decimal EarnedBasic, decimal Allowances, bool IncludeFestival, decimal? FestivalAmount, decimal Festival, decimal Gross, decimal SsfEmployee, decimal SsfEmployer,
     decimal Cit, decimal Tds, decimal OtherDeductions, decimal TotalDeductions, decimal Net, PayLine[] Items, string[] Warnings, decimal UnpaidLeaveDays);

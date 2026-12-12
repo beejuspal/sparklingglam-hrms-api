@@ -10,7 +10,7 @@ public static class AttendanceEndpoints
     {
         services.AddOptions<BasicAttendanceOptions>().Bind(configuration.GetSection("Attendance"))
             .Validate(options => options.IsValid(), "Configure same-day office hours in HH:mm format with start before end and a check-out grace of 0 to 720 minutes.").ValidateOnStart();
-        return services.AddScoped<AttendanceScheduleResolver>().AddScoped<AttendanceService>();
+        return services.AddScoped<AttendanceScheduleResolver>().AddScoped<AttendanceService>().AddScoped<MonthlySummaryService>();
     }
 
     public static IEndpointRouteBuilder MapBasicAttendance(this IEndpointRouteBuilder endpoints)
@@ -23,6 +23,8 @@ public static class AttendanceEndpoints
             Results.Ok(await service.HistoryAsync(Me(context), Me(context).EmployeeId ?? throw new PeopleFailure("employee_required", 403, "A linked employee profile is required for attendance."), from, to, page, pageSize, ct))).RequireAuthorization("permission:attendance.read.own");
         group.MapGet("/employees/{id:guid}", async (Guid id, HttpContext context, AttendanceService service, CancellationToken ct, string? from = null, string? to = null, int page = 1, int pageSize = 20) =>
             Results.Ok(await service.HistoryAsync(Me(context), id, from, to, page, pageSize, ct)));
+        group.MapGet("/monthly-summary", async (HttpContext context, MonthlySummaryService service, CancellationToken ct, int? bsYear = null, int? bsMonth = null) =>
+            Results.Ok(await service.GetAsync(Me(context), bsYear, bsMonth, ct)));
         MapAction(group, "/check-in", "check-in"); MapAction(group, "/check-out", "check-out");
         return endpoints;
     }

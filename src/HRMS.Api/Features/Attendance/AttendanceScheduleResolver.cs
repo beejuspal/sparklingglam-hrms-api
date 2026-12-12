@@ -29,6 +29,11 @@ public sealed class AttendanceScheduleResolver(SchedulingService scheduling, IOp
         { throw PeopleFailure.Conflict("The assigned shift has an unavailable or ambiguous timezone window. Ask HR to review it."); }
     }
 
+    /// <summary>A weekly day off in the employee's work calendar: paid without attendance, so there is nothing to clock.
+    /// A special working day or a day with no configured shift is not a weekly off.</summary>
+    public async Task<bool> IsWeeklyOffAsync(SqlConnection connection, DbTransaction transaction, Guid employee, DateTime date, CancellationToken ct) =>
+        (await scheduling.ResolveCalendarAsync(connection, transaction, employee, date, date, ct)).Days.Any(day => day.Kind == "WeeklyOff");
+
     public async Task<AttendanceSchedule> ForCheckInAsync(SqlConnection connection, DbTransaction transaction, Guid employee, DateTime now, string organizationZone, CancellationToken ct)
     {
         var today = LocalDate(now, organizationZone);

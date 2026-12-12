@@ -78,6 +78,14 @@ app.UseAuthorization();
 if (app.Environment.IsDevelopment())
 {
     app.MapOpenApi();
+    // Test page at /swagger. Sign in through the web app first; the browser shares that session with this localhost port.
+    // Changes need the CSRF token, and some need an idempotency key, so both are added to each request.
+    app.UseSwaggerUI(options =>
+    {
+        options.SwaggerEndpoint("/openapi/v1.json", "HRMS API");
+        // Not an async function: the page rebuilds it without that keyword, so it returns a promise instead.
+        options.UseRequestInterceptor("(req) => { if (!req.method || req.method === 'GET') return req; return fetch('/api/v1/auth/csrf', { credentials: 'same-origin' }).then((response) => response.json()).then((token) => { req.headers['X-CSRF-TOKEN'] = token.requestToken; if (!req.headers['Idempotency-Key']) req.headers['Idempotency-Key'] = crypto.randomUUID(); return req; }); }");
+    });
 }
 app.MapGetStatus();
 app.MapPasswordlessAuthentication();

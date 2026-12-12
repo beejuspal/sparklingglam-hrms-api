@@ -44,12 +44,14 @@ public sealed partial class PayrollService(SqlConnectionFactory connections, IOp
         if (value is null || value.Length != 12 || !Convert.TryFromBase64String(value, bytes, out var count) || count != 8) throw PeopleFailure.Invalid();
         return bytes;
     }
-    private async Task<DateTime> TodayAsync(SqlConnection c, DbTransaction? tx, CancellationToken ct)
+    private async Task<DateTime> TodayAsync(SqlConnection c, DbTransaction? tx, CancellationToken ct) => LocalDate(Now, await ZoneAsync(c, tx, ct));
+    private async Task<TimeZoneInfo> ZoneAsync(SqlConnection c, DbTransaction? tx, CancellationToken ct)
     {
         var zone = await c.QuerySingleAsync<string>(Cmd("SELECT TimeZoneId FROM org.Organizations WHERE Id=@Org;", new { Org }, tx, ct));
-        try { return TimeZoneInfo.ConvertTimeFromUtc(Now, TimeZoneInfo.FindSystemTimeZoneById(zone)).Date; }
+        try { return TimeZoneInfo.FindSystemTimeZoneById(zone); }
         catch (Exception error) when (error is TimeZoneNotFoundException or InvalidTimeZoneException) { throw PeopleFailure.Conflict("The organization timezone needs review."); }
     }
+    private static DateTime LocalDate(DateTime utc, TimeZoneInfo zone) => TimeZoneInfo.ConvertTimeFromUtc(DateTime.SpecifyKind(utc, DateTimeKind.Utc), zone).Date;
 
     // ---- Salary structures ----
 

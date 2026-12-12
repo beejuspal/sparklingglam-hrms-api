@@ -28,21 +28,9 @@ public sealed partial class CorrectionService
         var workingZone = snapshot.Record?.TimeZoneId ?? schedule!.TimeZoneId;
         ValidatePeriod(employee, row.WorkingDate, proposed.Start, proposed.End, workingZone: workingZone, scheduledEndUtc: snapshot.Record?.ScheduledEndUtc ?? schedule?.EndUtc);
         await ValidateWindowAsync(c, tx, row.EmployeeId, row.SessionId, proposed.Start, proposed.End, ct);
-        Guid approver; Guid? assignment;
-        if (row.IsDelegated)
-        {
-            if (row.AssignedApproverUserId == employee.UserId || !await ApproverEligibleAsync(c, tx, row.AssignedApproverUserId, LocalDate(Now, employee.TimeZoneId), ct))
-                throw PeopleFailure.Conflict("The delegated approver is unavailable. HR must reassign this request.");
-            approver = row.AssignedApproverUserId; assignment = null;
-        }
-        else
-        {
-            var resolved = await ResolveApproverAsync(c, tx, row.EmployeeId, employee.UserId, row.WorkingDate, employee.TimeZoneId, ct);
-            approver = resolved.ApproverUserId; assignment = resolved.Id;
-        }
         await c.ExecuteAsync(Cmd("""
             UPDATE attendance.CorrectionRequests SET RequestedInUtc=@Start,RequestedOutUtc=@End,Reason=@Reason,Status='Pending',IsOpen=1,
-                AssignedApproverUserId=@Approver,ApproverAssignmentId=@Assignment,OriginalRecordId=@Record,OriginalRecordVersion=@RecordVersion,
+                OriginalRecordId=@Record,OriginalRecordVersion=@RecordVersion,
                 OriginalSessionVersion=@SessionVersion,OriginalValuesJson=@Original,Revision=Revision+1,Remarks=NULL,UpdatedAtUtc=@Now
             WHERE OrganizationId=@Org AND Id=@Id;
             """, new
@@ -52,8 +40,6 @@ public sealed partial class CorrectionService
             Start = proposed.Start,
             End = proposed.End,
             Reason = reason,
-            Approver = approver,
-            Assignment = assignment,
             Record = snapshot.Record?.Id,
             RecordVersion = snapshot.Record?.Version,
             SessionVersion = snapshot.Session?.Version,
@@ -62,21 +48,6 @@ public sealed partial class CorrectionService
         }, tx, ct));
         var result = (await FindAsync(c, id, tx, ct))!;
         await HistoryAsync(c, tx, id, me.Id, "Revised", reason, row.Item(), result.Item(), ct); await tx.CommitAsync(ct); return result.Item();
-    }
-
-    public async Task<CorrectionItem> ReassignAsync(MeResponse me, Guid id, CorrectionDelegation input, CancellationToken ct)
-    {
-        if (!Can(me, "attendance.correction.manage")) throw new PeopleFailure("forbidden", 403, "HR correction-management permission is required.");
-        var remarks = Text(input.Remarks);
-        await using var c = await connections.OpenAsync(ct); await using var tx = await c.BeginTransactionAsync(ct);
-        var row = await LockedAsync(c, tx, id, ct); Check(row, input.Version);
-        if (row.Status is not ("Pending" or "MoreInformationRequired")) throw PeopleFailure.Conflict("Only an open correction can be reassigned.");
-        var employee = await EmployeeAsync(c, tx, row.EmployeeId, ct);
-        if (employee.UserId == input.ApproverUserId || !await ApproverEligibleAsync(c, tx, input.ApproverUserId, LocalDate(Now, employee.TimeZoneId), ct))
-            throw PeopleFailure.Conflict("Choose an eligible authorized approver other than the employee.");
-        await c.ExecuteAsync(Cmd("UPDATE attendance.CorrectionRequests SET AssignedApproverUserId=@Approver,ApproverAssignmentId=NULL,IsDelegated=1,UpdatedAtUtc=@Now WHERE OrganizationId=@Org AND Id=@Id;", new { Org, Id = id, Approver = input.ApproverUserId, Now }, tx, ct));
-        var result = (await FindAsync(c, id, tx, ct))!;
-        await HistoryAsync(c, tx, id, me.Id, "Reassigned", remarks, row.Item(), result.Item(), ct); await tx.CommitAsync(ct); return result.Item();
     }
 
     public async Task<CorrectionItem> CancelAsync(MeResponse me, Guid id, CorrectionDecision input, CancellationToken ct)
@@ -100,12 +71,11 @@ public sealed partial class CorrectionService
         await using var c = await connections.OpenAsync(ct); await using var tx = await c.BeginTransactionAsync(ct);
         var row = await LockedAsync(c, tx, id, ct);
         var employee = await EmployeeAsync(c, tx, row.EmployeeId, ct);
-        if (!Can(me, "attendance.correction.approve") || me.Id != row.AssignedApproverUserId || employee.UserId == me.Id || me.EmployeeId == row.EmployeeId)
-            throw new PeopleFailure("forbidden", 403, "Only the assigned approver can decide this request; self-approval is forbidden.");
+        if (!CanReview(me) || employee.UserId == me.Id || me.EmployeeId == row.EmployeeId)
+            throw new PeopleFailure("forbidden", 403, "Only an administrator can decide this request; self-approval is forbidden.");
         if (row.Status == action && action is "Approved" or "Rejected" && row.DecisionByUserId == me.Id &&
             row.FinalActionVersion?.AsSpan().SequenceEqual(expected) == true && row.Remarks == remarks)
         { await tx.CommitAsync(ct); return row.Item(); }
-        await RequireApproverAsync(c, tx, me, row, employee, ct);
         Check(row, input.Version);
         if (row.Status != "Pending") throw PeopleFailure.Conflict("This correction is not awaiting a decision.");
         if (action == "Approved" && await PayrollPeriodLock.IsLockedAsync(c, tx, Org, row.WorkingDate, row.WorkingDate, ct))

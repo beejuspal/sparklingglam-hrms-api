@@ -4,17 +4,14 @@ public sealed record LookupInput(string Code, string Name, bool IsActive, Guid? 
 public sealed record LookupItem(Guid Id, string Code, string Name, bool IsActive, Guid? ParentDepartmentId, string? Address, string Version);
 public sealed record EmergencyContact(string Name, string Relationship, string Phone);
 public sealed record EmployeeInput(string EmployeeCode, string FirstName, string LastName, string WorkEmail, string? Phone, string JoiningDate, string? LeavingDate, string Status, string? Version = null, EmergencyContact? EmergencyContact = null);
-public sealed record EmployeeItem(Guid Id, Guid? UserId, string EmployeeCode, string FirstName, string LastName, string WorkEmail, string? Phone, string JoiningDate, string? LeavingDate, string Status, string Version, EmergencyContact? EmergencyContact = null, Guid? PhotoFileObjectId = null);
+public sealed record EmployeeItem(Guid Id, Guid? UserId, string EmployeeCode, string FirstName, string LastName, string WorkEmail, string? Phone, string JoiningDate, string? LeavingDate, string Status, string Version, EmergencyContact? EmergencyContact = null, Guid? PhotoFileObjectId = null, bool SignInDeactivated = false);
 public sealed record EmployeePage(EmployeeItem[] Items, int Total, int Page, int PageSize);
 public sealed record EmploymentInput(Guid DepartmentId, Guid DesignationId, Guid WorkLocationId, string EmploymentType, string EffectiveFrom, string? EffectiveTo, string Version);
 public sealed record ManagerInput(Guid ManagerEmployeeId, string EffectiveFrom, string? EffectiveTo, string Version);
-public sealed record ApproverInput(Guid ApproverUserId, string RequestKind, string EffectiveFrom, string? EffectiveTo, string Version);
 public sealed record EndAssignmentInput(string EffectiveTo, string Version);
-public sealed record ApproverItem(Guid Id, string DisplayName, string Email);
 public sealed record EmploymentItem(Guid Id, Guid DepartmentId, Guid DesignationId, Guid WorkLocationId, string EmploymentType, string EffectiveFrom, string? EffectiveTo);
 public sealed record ManagerItem(Guid Id, Guid ManagerEmployeeId, string EffectiveFrom, string? EffectiveTo);
-public sealed record ApproverAssignmentItem(Guid Id, Guid ApproverUserId, string RequestKind, string EffectiveFrom, string? EffectiveTo);
-public sealed record AssignmentsResponse(EmploymentItem[] Employment, ManagerItem[] Managers, ApproverAssignmentItem[] Approvers);
+public sealed record AssignmentsResponse(EmploymentItem[] Employment, ManagerItem[] Managers);
 
 internal sealed class EmployeeRow
 {

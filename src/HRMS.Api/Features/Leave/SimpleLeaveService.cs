@@ -65,15 +65,14 @@ public sealed partial class SimpleLeaveService(SqlConnectionFactory connections,
         throw PeopleFailure.Missing();
     }
     private async Task<bool> PrivateAsync(SqlConnection c, DbTransaction? tx, MeResponse me, Guid employee, CancellationToken ct) => GlobalRead(me) ||
-        (me.EmployeeId == employee && OwnRead(me)) || (Can(me, "leave.request.approve") && Can(me, "leave.read.team") && me.EmployeeId.HasValue && await TeamAsync(c, tx, employee, me.EmployeeId, await TodayAsync(c, tx, ct), ct) > 0);
+        (me.EmployeeId == employee && OwnRead(me));
     private async Task RequireReviewAsync(SqlConnection c, DbTransaction tx, MeResponse me, Guid employee, CancellationToken ct)
     {
         Require(me, "leave.request.approve");
         var profile = await EmployeeAsync(c, tx, employee, ct) ?? throw PeopleFailure.Missing();
         if (me.EmployeeId == employee || me.Id == profile.UserId) throw new PeopleFailure("forbidden", 403, "Self-approval is forbidden.");
-        if (GlobalRead(me)) return;
-        if (Can(me, "leave.read.team") && me.EmployeeId.HasValue && await TeamAsync(c, tx, employee, me.EmployeeId, await TodayAsync(c, tx, ct), ct) > 0) return;
-        throw new PeopleFailure("forbidden", 403, "Only an authorized current team manager or HR reviewer can decide this request.");
+        // Only administrators (SuperAdmin, AdminHR) hold the manage permission; there are no per-employee approvers.
+        if (!Can(me, "leave.request.manage")) throw new PeopleFailure("forbidden", 403, "Only an administrator can decide this request.");
     }
     private Task HistoryAsync(SqlConnection c, DbTransaction tx, Guid request, Guid actor, string action, string? remarks, CancellationToken ct) => c.ExecuteAsync(Cmd("INSERT [leave].SimpleHistory(Id,OrganizationId,RequestId,ActorUserId,Action,Remarks,CreatedAtUtc) VALUES(NEWID(),@Org,@Request,@Actor,@Action,@Remarks,@Now);", new { Org, Request = request, Actor = actor, Action = action, Remarks = remarks, Now }, tx, ct));
     private sealed class EmployeeState { public Guid Id { get; set; } public Guid? UserId { get; set; } public DateTime JoiningDate { get; set; } public DateTime? LeavingDate { get; set; } public string Status { get; set; } = ""; }

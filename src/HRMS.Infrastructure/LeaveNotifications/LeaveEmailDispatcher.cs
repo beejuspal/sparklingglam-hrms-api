@@ -60,21 +60,10 @@ public sealed class LeaveEmailDispatcher(SqlConnectionFactory connections, IOpti
                       JOIN auth.Permissions p ON p.Id=rp.PermissionId
                       WHERE ur.OrganizationId=u.OrganizationId AND ur.UserId=u.Id AND p.Code IN ('leave.read.own','leave.request.create')))
                     OR ((owner.UserId IS NULL OR owner.UserId<>u.Id) AND (u.EmployeeId IS NULL OR u.EmployeeId<>r.EmployeeId)
-                      AND r.Status='Pending' AND EXISTS(
-                    SELECT 1 FROM auth.UserRoles ur JOIN auth.RolePermissions rp ON rp.OrganizationId=ur.OrganizationId AND rp.RoleId=ur.RoleId
-                    JOIN auth.Permissions p ON p.Id=rp.PermissionId
-                    WHERE ur.OrganizationId=u.OrganizationId AND ur.UserId=u.Id AND p.Code='leave.request.approve')
-                      AND (EXISTS(
-                        SELECT 1 FROM auth.UserRoles ur JOIN auth.RolePermissions rp ON rp.OrganizationId=ur.OrganizationId AND rp.RoleId=ur.RoleId
+                      AND r.Status='Pending' AND (
+                        SELECT COUNT(DISTINCT p.Code) FROM auth.UserRoles ur JOIN auth.RolePermissions rp ON rp.OrganizationId=ur.OrganizationId AND rp.RoleId=ur.RoleId
                         JOIN auth.Permissions p ON p.Id=rp.PermissionId
-                        WHERE ur.OrganizationId=u.OrganizationId AND ur.UserId=u.Id AND p.Code IN ('leave.read.all','leave.request.manage'))
-                        OR (EXISTS(
-                          SELECT 1 FROM auth.UserRoles ur JOIN auth.RolePermissions rp ON rp.OrganizationId=ur.OrganizationId AND rp.RoleId=ur.RoleId
-                          JOIN auth.Permissions p ON p.Id=rp.PermissionId
-                          WHERE ur.OrganizationId=u.OrganizationId AND ur.UserId=u.Id AND p.Code='leave.read.team')
-                          AND EXISTS(SELECT 1 FROM people.EmployeeManagerAssignments m
-                            WHERE m.OrganizationId=u.OrganizationId AND m.EmployeeId=r.EmployeeId AND m.ManagerEmployeeId=u.EmployeeId
-                              AND m.EffectiveFrom<=@Today AND (m.EffectiveTo IS NULL OR m.EffectiveTo>@Today))))));
+                        WHERE ur.OrganizationId=u.OrganizationId AND ur.UserId=u.Id AND p.Code IN ('leave.request.approve','leave.request.manage'))=2));
                 """, new { Org = organization, Request = delivery.LeaveRequestId, Recipient = delivery.RecipientUserId, Today = today },
                 commandTimeout: 5, cancellationToken: cancellationToken));
             var eligible = recipient is not null &&

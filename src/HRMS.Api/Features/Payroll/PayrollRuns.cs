@@ -25,8 +25,8 @@ public sealed partial class PayrollService
     {
         Require(me, "salary.manage", "payroll.approve");
         await using var c = await connections.OpenAsync(ct);
-        var today = await TodayAsync(c, null, ct);
-        return (await c.QueryAsync<RunRow>(Cmd($"SELECT {RunColumns} FROM payroll.Runs r WHERE r.OrganizationId=@Org ORDER BY r.BsYear DESC,r.BsMonth DESC;", new { Org }, null, ct))).Select(row => row.Item(today)).ToArray();
+        var zone = await ZoneAsync(c, null, ct);
+        return (await c.QueryAsync<RunRow>(Cmd($"SELECT {RunColumns} FROM payroll.Runs r WHERE r.OrganizationId=@Org ORDER BY r.BsYear DESC,r.BsMonth DESC;", new { Org }, null, ct))).Select(row => row.Item(zone, Now)).ToArray();
     }
 
     public async Task<PayrollRunDetail> RunAsync(MeResponse me, Guid id, CancellationToken ct)
@@ -98,6 +98,8 @@ public sealed partial class PayrollService
         var run = await LockedRunAsync(c, tx, id, input.Version, ct);
         if (action is "Submit" or "Approve" && !NepalFiscalYear.HasEnded(run.BsYear, run.BsMonth, DateOnly.FromDateTime(await TodayAsync(c, tx, ct))))
             throw PeopleFailure.Conflict($"This month has not ended yet. Payroll can be {(action == "Submit" ? "submitted" : "approved")} from the day after the month's last day.");
+        if (action == "Submit" && run.NeedsRecalculation(await ZoneAsync(c, tx, ct), Now))
+            throw new PeopleFailure("payroll_recalculation_required", 409, "This draft was calculated before the month ended. Recalculate it so the final attendance and leave are used, then submit.");
         switch (action)
         {
             case "Submit":
@@ -238,11 +240,11 @@ public sealed partial class PayrollService
     private async Task<PayrollRunDetail> DetailAsync(SqlConnection c, DbTransaction? tx, Guid id, CancellationToken ct)
     {
         var run = await c.QuerySingleOrDefaultAsync<RunRow>(Cmd($"SELECT {RunColumns} FROM payroll.Runs r WHERE r.OrganizationId=@Org AND r.Id=@Id;", new { Org, Id = id }, tx, ct)) ?? throw PeopleFailure.Missing();
-        var today = await TodayAsync(c, tx, ct);
+        var zone = await ZoneAsync(c, tx, ct);
         var lines = (await c.QueryAsync<LineRow>(Cmd($"SELECT {LineColumns} FROM {LineJoin} WHERE l.OrganizationId=@Org AND l.RunId=@Id ORDER BY e.EmployeeCode;", new { Org, Id = id }, tx, ct))).Select(row => row.Item()).ToArray();
         var history = (await c.QueryAsync<PayrollHistoryItem>(Cmd("SELECT ActorUserId,Action,Remarks,CreatedAtUtc FROM payroll.RunHistory WHERE OrganizationId=@Org AND RunId=@Id ORDER BY CreatedAtUtc,Id;", new { Org, Id = id }, tx, ct)))
             .Select(item => item with { CreatedAtUtc = Utc(item.CreatedAtUtc) }).ToArray();
-        return new(run.Item(today), lines, history);
+        return new(run.Item(zone, Now), lines, history);
     }
 
     private Task HistoryAsync(SqlConnection c, DbTransaction tx, Guid run, Guid actor, string action, string? remarks, CancellationToken ct) =>
@@ -266,8 +268,10 @@ public sealed partial class PayrollService
         public byte[] Version { get; set; } = []; public int EmployeeCount { get; set; }
         public decimal TotalGross { get; set; }
         public decimal TotalNet { get; set; }
-        public PayrollRunItem Item(DateTime today) => new(Id, BsYear, BsMonth, FiscalYear, Day(FromDate), Day(ToDate), MonthDays, Status, JsonSerializer.Deserialize<string[]>(WarningsJson, Json) ?? [],
-            EmployeeCount, TotalGross, TotalNet, CreatedByUserId, SubmittedByUserId, Utc(SubmittedAtUtc), ApprovedByUserId, Utc(ApprovedAtUtc), Utc(CalculatedAtUtc), Convert.ToBase64String(Version), ToDate < today);
+        /// <summary>NeedsRecalculation: a draft whose last calculation was on or before its last day, now that the month has ended.</summary>
+        public PayrollRunItem Item(TimeZoneInfo zone, DateTime nowUtc) => new(Id, BsYear, BsMonth, FiscalYear, Day(FromDate), Day(ToDate), MonthDays, Status, JsonSerializer.Deserialize<string[]>(WarningsJson, Json) ?? [],
+            EmployeeCount, TotalGross, TotalNet, CreatedByUserId, SubmittedByUserId, Utc(SubmittedAtUtc), ApprovedByUserId, Utc(ApprovedAtUtc), Utc(CalculatedAtUtc), Convert.ToBase64String(Version), ToDate < LocalDate(nowUtc, zone), NeedsRecalculation(zone, nowUtc));
+        public bool NeedsRecalculation(TimeZoneInfo zone, DateTime nowUtc) => Status == "Draft" && ToDate < LocalDate(nowUtc, zone) && LocalDate(CalculatedAtUtc, zone) <= ToDate;
     }
 
     private sealed class LineRow

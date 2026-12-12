@@ -14,7 +14,9 @@ public sealed partial class SchedulingService
         RequireManage(me);
         var code = Code(input.Code); var name = Text(input.Name, 150); var date = Date(input.EffectiveFrom); var start = Time(input.StartTime); var end = Time(input.EndTime); var mask = Days(input.WorkingDays);
         var duration = (end.ToTimeSpan() - start.ToTimeSpan()).TotalMinutes; if (duration < 0) duration += 1440;
-        if (start == end || input.GraceMinutes < 0 || input.GraceMinutes > duration || input.FullDayMinutes < 1 || input.FullDayMinutes > duration || input.HalfDayMinutes < 1 || input.HalfDayMinutes > input.FullDayMinutes || input.OptionalHolidayQuota is < 0 or > 366) throw PeopleFailure.Invalid();
+        if (start == end || input.GraceMinutes < 0 || input.GraceMinutes > duration || input.FullDayMinutes < 1 || input.FullDayMinutes > duration || input.HalfDayMinutes < 1 ||
+            input.HalfDayMinutes > input.FullDayMinutes || input.OptionalHolidayQuota is < 0 or > 366)
+            throw PeopleFailure.Invalid();
         var zone = Text(input.TimeZoneId, 100);
         try { _ = ShiftWindow.ForDate(DateOnly.FromDateTime(date), start, end, zone); }
         catch (Exception error) when (error is ArgumentException or TimeZoneNotFoundException or InvalidTimeZoneException) { throw PeopleFailure.Conflict("Use a valid timezone and shift endpoints that are not ambiguous or nonexistent local times."); }

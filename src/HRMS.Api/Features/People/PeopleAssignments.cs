@@ -7,17 +7,6 @@ namespace HRMS.Api.Features.People;
 
 public sealed partial class PeopleService
 {
-    private const string EligibleApprover = "u.Status='Active' AND u.IsEmploymentEligible=1 AND (u.EmployeeId IS NULL OR EXISTS(SELECT 1 FROM people.Employees e WHERE e.OrganizationId=u.OrganizationId AND e.Id=u.EmployeeId AND e.UserId=u.Id AND e.Status='Active' AND e.JoiningDate<=@Today AND (e.LeavingDate IS NULL OR e.LeavingDate>=@Today))) AND EXISTS(SELECT 1 FROM auth.UserRoles ur JOIN auth.RolePermissions rp ON rp.OrganizationId=ur.OrganizationId AND rp.RoleId=ur.RoleId JOIN auth.Permissions p ON p.Id=rp.PermissionId WHERE ur.OrganizationId=u.OrganizationId AND ur.UserId=u.Id AND p.Code=@Permission)";
-    private static string ApprovalPermission(string? kind) => kind switch { "Leave" => "leave.request.approve", "AttendanceCorrection" => "attendance.correction.approve", _ => throw PeopleFailure.Invalid() };
-    public async Task<ApproverItem[]> ApproversAsync(string? kind, string? search, CancellationToken ct)
-    {
-        var permission = ApprovalPermission(kind);
-        if ((search?.Length ?? 0) > 100) throw PeopleFailure.Invalid();
-        await using var c = await connections.OpenAsync(ct);
-        var today = await TodayAsync(c, null, ct);
-        return (await c.QueryAsync<ApproverItem>(Cmd($"SELECT TOP(50) u.Id,u.DisplayName,u.Email FROM auth.Users u WHERE u.OrganizationId=@Org AND {EligibleApprover} AND (@Search='' OR CHARINDEX(@Search,u.DisplayName)>0 OR CHARINDEX(@Search,u.Email)>0) ORDER BY u.DisplayName,u.Id;", new { Org, Today = today, Permission = permission, Search = search ?? "" }, null, ct))).ToArray();
-    }
-
     public async Task<AssignmentsResponse> AssignmentsAsync(MeResponse me, Guid employee, CancellationToken ct)
     {
         _ = await GetEmployeeAsync(me, employee, ct);
@@ -26,8 +15,7 @@ public sealed partial class PeopleService
         const string dates = "CONVERT(varchar(10),EffectiveFrom,23) EffectiveFrom,CONVERT(varchar(10),EffectiveTo,23) EffectiveTo";
         var employment = (await c.QueryAsync<EmploymentItem>(Cmd($"SELECT Id,DepartmentId,DesignationId,WorkLocationId,EmploymentType,{dates} FROM people.EmployeeEmploymentHistory WHERE OrganizationId=@Org AND EmployeeId=@Employee ORDER BY EffectiveFrom DESC,Id;", args, null, ct))).ToArray();
         var managers = (await c.QueryAsync<ManagerItem>(Cmd($"SELECT Id,ManagerEmployeeId,{dates} FROM people.EmployeeManagerAssignments WHERE OrganizationId=@Org AND EmployeeId=@Employee ORDER BY EffectiveFrom DESC,Id;", args, null, ct))).ToArray();
-        var approvers = (await c.QueryAsync<ApproverAssignmentItem>(Cmd($"SELECT Id,ApproverUserId,RequestKind,{dates} FROM people.ApprovalAssignments WHERE OrganizationId=@Org AND EmployeeId=@Employee ORDER BY EffectiveFrom DESC,Id;", args, null, ct))).ToArray();
-        return new(employment, managers, approvers);
+        return new(employment, managers);
     }
 
     public Task<EmployeeItem> AddEmploymentAsync(Guid employee, EmploymentInput input, Guid actor, CancellationToken ct)
@@ -37,12 +25,7 @@ public sealed partial class PeopleService
     }
     public Task<EmployeeItem> AddManagerAsync(Guid employee, ManagerInput input, Guid actor, CancellationToken ct)
         => AddAssignmentAsync(employee, "manager", input, input.EffectiveFrom, input.EffectiveTo, input.Version, actor, ct);
-    public Task<EmployeeItem> AddApproverAsync(Guid employee, ApproverInput input, Guid actor, CancellationToken ct)
-    {
-        _ = ApprovalPermission(input.RequestKind);
-        return AddAssignmentAsync(employee, "approver", input, input.EffectiveFrom, input.EffectiveTo, input.Version, actor, ct);
-    }
-    private static string AssignmentTable(string kind) => kind switch { "employment" => "people.EmployeeEmploymentHistory", "manager" => "people.EmployeeManagerAssignments", "approver" => "people.ApprovalAssignments", _ => throw PeopleFailure.Missing() };
+    private static string AssignmentTable(string kind) => kind switch { "employment" => "people.EmployeeEmploymentHistory", "manager" => "people.EmployeeManagerAssignments", _ => throw PeopleFailure.Missing() };
     private async Task<EmployeeItem> AddAssignmentAsync(Guid employee, string kind, object input, string fromText, string? toText, string version, Guid actor, CancellationToken ct)
     {
         var from = Date(fromText); var to = toText is null ? (DateTime?)null : Date(toText);
@@ -53,12 +36,10 @@ public sealed partial class PeopleService
         await LockAsync(c, tx, ct);
         var row = await EmployeeAsync(c, employee, tx, ct); CheckVersion(row, version);
         if (from < row.JoiningDate || (row.LeavingDate is { } leaving && (from > leaving || to is null || to > leaving.AddDays(1)))) throw PeopleFailure.Invalid();
-        var requestKind = (input as ApproverInput)?.RequestKind;
-        var predicate = kind == "approver" ? "AND RequestKind=@RequestKind" : "";
-        var args = new DynamicParameters(new { Org, Employee = employee, From = from, To = to, RequestKind = requestKind, Actor = actor, Id = Guid.NewGuid() });
+        var args = new DynamicParameters(new { Org, Employee = employee, From = from, To = to, Actor = actor, Id = Guid.NewGuid() });
         // A successor closes only an earlier open interval. Historical finite intervals are never silently rewritten.
-        await c.ExecuteAsync(Cmd($"UPDATE {table} SET EffectiveTo=@From WHERE OrganizationId=@Org AND EmployeeId=@Employee AND EffectiveTo IS NULL AND EffectiveFrom<@From {predicate};", args, tx, ct));
-        if (await c.ExecuteScalarAsync<int>(Cmd($"SELECT COUNT(*) FROM {table} WHERE OrganizationId=@Org AND EmployeeId=@Employee AND (@To IS NULL OR EffectiveFrom<@To) AND (EffectiveTo IS NULL OR EffectiveTo>@From) {predicate};", args, tx, ct)) != 0) throw PeopleFailure.Conflict("The assignment overlaps an existing effective period.");
+        await c.ExecuteAsync(Cmd($"UPDATE {table} SET EffectiveTo=@From WHERE OrganizationId=@Org AND EmployeeId=@Employee AND EffectiveTo IS NULL AND EffectiveFrom<@From;", args, tx, ct));
+        if (await c.ExecuteScalarAsync<int>(Cmd($"SELECT COUNT(*) FROM {table} WHERE OrganizationId=@Org AND EmployeeId=@Employee AND (@To IS NULL OR EffectiveFrom<@To) AND (EffectiveTo IS NULL OR EffectiveTo>@From);", args, tx, ct)) != 0) throw PeopleFailure.Conflict("The assignment overlaps an existing effective period.");
         if (input is EmploymentInput employment)
         {
             var valid = await c.ExecuteScalarAsync<int>(Cmd("SELECT (SELECT COUNT(*) FROM people.Departments WHERE OrganizationId=@Org AND Id=@DepartmentId AND IsActive=1)+(SELECT COUNT(*) FROM people.Designations WHERE OrganizationId=@Org AND Id=@DesignationId AND IsActive=1)+(SELECT COUNT(*) FROM people.WorkLocations WHERE OrganizationId=@Org AND Id=@WorkLocationId AND IsActive=1);", new { Org, employment.DepartmentId, employment.DesignationId, employment.WorkLocationId }, tx, ct));
@@ -74,14 +55,6 @@ public sealed partial class PeopleService
             CheckManagerCycle(edges, employee, manager.ManagerEmployeeId, from, to);
             args.Add("Manager", manager.ManagerEmployeeId);
             await c.ExecuteAsync(Cmd($"INSERT {table}(Id,OrganizationId,EmployeeId,ManagerEmployeeId,EffectiveFrom,EffectiveTo,CreatedByUserId) VALUES(@Id,@Org,@Employee,@Manager,@From,@To,@Actor);", args, tx, ct));
-        }
-        else if (input is ApproverInput approver)
-        {
-            if (row.UserId == approver.ApproverUserId) throw PeopleFailure.Conflict("An employee cannot approve their own requests.");
-            var today = await TodayAsync(c, tx, ct);
-            if (await c.ExecuteScalarAsync<int>(Cmd($"SELECT COUNT(*) FROM auth.Users u WHERE u.OrganizationId=@Org AND u.Id=@Approver AND {EligibleApprover} AND (u.EmployeeId IS NULL OR EXISTS(SELECT 1 FROM people.Employees e WHERE e.OrganizationId=u.OrganizationId AND e.Id=u.EmployeeId AND e.JoiningDate<=@From AND (e.LeavingDate IS NULL OR (@To IS NOT NULL AND e.LeavingDate>=DATEADD(day,-1,@To)))));", new { Org, Approver = approver.ApproverUserId, Today = today, From = from, To = to, Permission = ApprovalPermission(approver.RequestKind) }, tx, ct)) != 1) throw PeopleFailure.Invalid();
-            args.Add("Approver", approver.ApproverUserId);
-            await c.ExecuteAsync(Cmd($"INSERT {table}(Id,OrganizationId,EmployeeId,ApproverUserId,RequestKind,EffectiveFrom,EffectiveTo,CreatedByUserId) VALUES(@Id,@Org,@Employee,@Approver,@RequestKind,@From,@To,@Actor);", args, tx, ct));
         }
         await TouchAndAuditAsync(c, tx, employee, actor, $"{kind}.assigned", ct);
         var result = await EmployeeAsync(c, employee, tx, ct);

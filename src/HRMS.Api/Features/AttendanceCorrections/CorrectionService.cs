@@ -7,6 +7,7 @@ using HRMS.Api.Features.Authentication;
 using HRMS.Api.Features.People;
 using HRMS.Infrastructure.Attendance;
 using HRMS.Infrastructure.Authentication;
+using HRMS.Infrastructure.CorrectionNotifications;
 using HRMS.Infrastructure.Database;
 using HRMS.Infrastructure.Scheduling;
 using Microsoft.Data.SqlClient;
@@ -53,8 +54,10 @@ public sealed partial class CorrectionService(SqlConnectionFactory connections, 
     }
     private Task<CorrectionRow?> FindAsync(SqlConnection c, Guid id, DbTransaction? tx, CancellationToken ct) =>
         c.QuerySingleOrDefaultAsync<CorrectionRow>(Cmd($"SELECT {Columns} FROM {EmployeeJoin} WHERE r.OrganizationId=@Org AND r.Id=@Id;", new { Org, Id = id }, tx, ct));
+    // Only administrators (SuperAdmin, AdminHR) hold the manage permission; there are no per-employee approvers.
+    private static bool CanReview(MeResponse me) => Can(me, "attendance.correction.approve") && Can(me, "attendance.correction.manage");
     private static bool Readable(MeResponse me, CorrectionRow row) => Can(me, "attendance.correction.manage") ||
-        (Can(me, "attendance.correction.create") && me.EmployeeId == row.EmployeeId) || (Can(me, "attendance.correction.approve") && me.Id == row.AssignedApproverUserId);
+        (Can(me, "attendance.correction.create") && me.EmployeeId == row.EmployeeId);
     private static void RequireOwn(MeResponse me, CorrectionRow row)
     {
         if (me.EmployeeId != row.EmployeeId || !Can(me, "attendance.correction.create")) throw PeopleFailure.Missing();
@@ -148,32 +151,13 @@ public sealed partial class CorrectionService(SqlConnectionFactory connections, 
             """, new { Org, Session = session, Start = start, End = end }, tx, ct)) != 0)
             throw PeopleFailure.Conflict("The requested window would put an existing break outside its attendance session.");
     }
-    private async Task<bool> ApproverEligibleAsync(SqlConnection c, DbTransaction tx, Guid user, DateTime today, CancellationToken ct) =>
-        await c.ExecuteScalarAsync<int>(Cmd("""
-            SELECT COUNT(*) FROM auth.Users u JOIN org.Organizations o ON o.Id=u.OrganizationId AND o.Status='Active'
-            WHERE u.OrganizationId=@Org AND u.Id=@User AND u.Status='Active' AND u.IsEmploymentEligible=1
-            AND (u.EmployeeId IS NULL OR EXISTS(SELECT 1 FROM people.Employees e WHERE e.OrganizationId=u.OrganizationId AND e.Id=u.EmployeeId AND e.UserId=u.Id
-                AND e.Status='Active' AND e.JoiningDate<=@Today AND (e.LeavingDate IS NULL OR e.LeavingDate>=@Today)))
-            AND EXISTS(SELECT 1 FROM auth.UserRoles ur JOIN auth.RolePermissions rp ON rp.OrganizationId=ur.OrganizationId AND rp.RoleId=ur.RoleId
-                JOIN auth.Permissions p ON p.Id=rp.PermissionId WHERE ur.OrganizationId=u.OrganizationId AND ur.UserId=u.Id AND p.Code='attendance.correction.approve');
-            """, new { Org, User = user, Today = today }, tx, ct)) == 1;
-    private async Task<ApproverState> ResolveApproverAsync(SqlConnection c, DbTransaction tx, Guid employee, Guid? employeeUser, DateTime date, string zone, CancellationToken ct)
+    /// <summary>Records the transition and queues its email in the same transaction.</summary>
+    private async Task HistoryAsync(SqlConnection c, DbTransaction tx, Guid request, Guid actor, string action, string? remarks, object? original, object? updated, CancellationToken ct)
     {
-        var candidates = (await c.QueryAsync<ApproverState>(Cmd("SELECT Id,ApproverUserId FROM people.ApprovalAssignments WHERE OrganizationId=@Org AND EmployeeId=@Employee AND RequestKind='AttendanceCorrection' AND EffectiveFrom<=@Date AND (EffectiveTo IS NULL OR EffectiveTo>@Date);", new { Org, Employee = employee, Date = date }, tx, ct))).ToArray();
-        if (candidates.Length != 1 || candidates[0].ApproverUserId == employeeUser || !await ApproverEligibleAsync(c, tx, candidates[0].ApproverUserId, LocalDate(Now, zone), ct))
-            throw PeopleFailure.Conflict("An eligible, authorized approver other than the employee must be assigned for this working date.");
-        return candidates[0];
+        var id = Guid.NewGuid();
+        await c.ExecuteAsync(Cmd("INSERT attendance.CorrectionHistory(Id,OrganizationId,RequestId,ActorUserId,Action,Remarks,OriginalValuesJson,NewValuesJson) VALUES(@Id,@Org,@Request,@Actor,@Action,@Remarks,@Original,@Updated);", new { Id = id, Org, Request = request, Actor = actor, Action = action, Remarks = remarks, Original = original is null ? null : JsonSerializer.Serialize(original), Updated = updated is null ? null : JsonSerializer.Serialize(updated) }, tx, ct));
+        await CorrectionEmailOutbox.QueueAsync(c, tx, Org, request, action, id, Now, ct);
     }
-    private async Task RequireApproverAsync(SqlConnection c, DbTransaction tx, MeResponse me, CorrectionRow row, EmployeeState employee, CancellationToken ct)
-    {
-        if (!Can(me, "attendance.correction.approve") || me.Id != row.AssignedApproverUserId || employee.UserId == me.Id || me.EmployeeId == row.EmployeeId)
-            throw new PeopleFailure("forbidden", 403, "Only the assigned approver can decide this request; self-approval is forbidden.");
-        if (!await ApproverEligibleAsync(c, tx, me.Id, LocalDate(Now, employee.TimeZoneId), ct)) throw new PeopleFailure("forbidden", 403, "The assigned approver is no longer eligible.");
-        if (!row.IsDelegated && await c.ExecuteScalarAsync<int>(Cmd("SELECT COUNT(*) FROM people.ApprovalAssignments WHERE OrganizationId=@Org AND Id=@Assignment AND EmployeeId=@Employee AND ApproverUserId=@User AND RequestKind='AttendanceCorrection' AND EffectiveFrom<=@Date AND (EffectiveTo IS NULL OR EffectiveTo>@Date);", new { Org, Assignment = row.ApproverAssignmentId, Employee = row.EmployeeId, User = me.Id, Date = row.WorkingDate }, tx, ct)) != 1)
-            throw PeopleFailure.Conflict("The approver assignment changed. HR must explicitly reassign this request before a decision.");
-    }
-    private Task HistoryAsync(SqlConnection c, DbTransaction tx, Guid request, Guid actor, string action, string? remarks, object? original, object? updated, CancellationToken ct) =>
-        c.ExecuteAsync(Cmd("INSERT attendance.CorrectionHistory(Id,OrganizationId,RequestId,ActorUserId,Action,Remarks,OriginalValuesJson,NewValuesJson) VALUES(NEWID(),@Org,@Request,@Actor,@Action,@Remarks,@Original,@Updated);", new { Org, Request = request, Actor = actor, Action = action, Remarks = remarks, Original = original is null ? null : JsonSerializer.Serialize(original), Updated = updated is null ? null : JsonSerializer.Serialize(updated) }, tx, ct));
 
     public async Task<CorrectionPage> ListAsync(MeResponse me, string scope, string? status, int page, int size, CancellationToken ct)
     {
@@ -181,7 +165,7 @@ public sealed partial class CorrectionService(SqlConnectionFactory connections, 
         var predicate = scope switch
         {
             "all" when Can(me, "attendance.correction.manage") => "1=1",
-            "assigned" when Can(me, "attendance.correction.approve") => "AssignedApproverUserId=@User",
+            "assigned" when CanReview(me) => "EmployeeId<>COALESCE(@Employee,'00000000-0000-0000-0000-000000000000')",
             "own" when Can(me, "attendance.correction.create") && me.EmployeeId.HasValue => "EmployeeId=@Employee",
             _ => throw new PeopleFailure("forbidden", 403, "You do not have permission for this correction inbox.")
         };
@@ -214,14 +198,14 @@ public sealed partial class CorrectionService(SqlConnectionFactory connections, 
         var workingZone = original.Record?.TimeZoneId ?? schedule!.TimeZoneId;
         ValidatePeriod(profile, date, proposed.Start, proposed.End, workingZone: workingZone, scheduledEndUtc: original.Record?.ScheduledEndUtc ?? schedule?.EndUtc); await ValidateWindowAsync(c, tx, employee, input.SessionId, proposed.Start, proposed.End, ct);
         if (input.Type == "MissingFullDay" && await c.ExecuteScalarAsync<int>(Cmd("SELECT COUNT(*) FROM attendance.AttendanceSessions WHERE OrganizationId=@Org AND EmployeeId=@Employee AND AttendanceRecordId=@Record;", new { Org, Employee = employee, Record = original.Record?.Id }, tx, ct)) > 0) throw PeopleFailure.Conflict("This date already has attendance sessions; correct the affected session instead.");
-        var approver = await ResolveApproverAsync(c, tx, employee, profile.UserId, date, profile.TimeZoneId, ct);
         var issue = input.SessionId is { } session ? $"{session:N}:{(input.Type.EndsWith("CheckIn", StringComparison.Ordinal) ? "IN" : input.Type.EndsWith("CheckOut", StringComparison.Ordinal) ? "OUT" : "WINDOW")}" : "NEW";
         var id = Guid.NewGuid();
+        // The approver column is a leftover of per-employee approvers and cannot be null; it records the requester and is never read.
         await c.ExecuteAsync(Cmd("""
             INSERT attendance.CorrectionRequests(Id,OrganizationId,EmployeeId,WorkingDate,SessionId,Type,IssueKey,RequestedInUtc,RequestedOutUtc,Reason,Status,IsOpen,
-                AssignedApproverUserId,ApproverAssignmentId,OriginalRecordId,OriginalRecordVersion,OriginalSessionVersion,OriginalValuesJson)
-            VALUES(@Id,@Org,@Employee,@Date,@Session,@Type,@Issue,@Start,@End,@Reason,'Pending',1,@Approver,@Assignment,@Record,@RecordVersion,@SessionVersion,@Original);
-            """, new { Id = id, Org, Employee = employee, Date = date, Session = input.SessionId, input.Type, Issue = issue, Start = proposed.Start, End = proposed.End, Reason = reason, Approver = approver.ApproverUserId, Assignment = approver.Id, Record = original.Record?.Id, RecordVersion = original.Record?.Version, SessionVersion = original.Session?.Version, Original = original.Json }, tx, ct));
+                AssignedApproverUserId,OriginalRecordId,OriginalRecordVersion,OriginalSessionVersion,OriginalValuesJson)
+            VALUES(@Id,@Org,@Employee,@Date,@Session,@Type,@Issue,@Start,@End,@Reason,'Pending',1,@User,@Record,@RecordVersion,@SessionVersion,@Original);
+            """, new { Id = id, Org, Employee = employee, Date = date, Session = input.SessionId, input.Type, Issue = issue, Start = proposed.Start, End = proposed.End, Reason = reason, User = me.Id, Record = original.Record?.Id, RecordVersion = original.Record?.Version, SessionVersion = original.Session?.Version, Original = original.Json }, tx, ct));
         var result = (await FindAsync(c, id, tx, ct))!;
         await HistoryAsync(c, tx, id, me.Id, "Submitted", null, null, result.Item(), ct); await tx.CommitAsync(ct); return result.Item();
     }
@@ -262,5 +246,4 @@ public sealed partial class CorrectionService(SqlConnectionFactory connections, 
     }
     private sealed record AttendanceSnapshot(RecordState? Record, SessionState? Session, string Json);
     private sealed class BreakSnapshot { public Guid Id { get; set; } public DateTime StartAtUtc { get; set; } public DateTime? EndAtUtc { get; set; } }
-    private sealed class ApproverState { public Guid Id { get; set; } public Guid ApproverUserId { get; set; } }
 }

@@ -41,9 +41,16 @@ public sealed class PayrollApprovalTests
         var early = await Assert.ThrowsAsync<PeopleFailure>(() => f.Payroll.TransitionAsync(f.Hr, run.Run.Id, "Submit", new(run.Run.Version), default));
         Assert.Equal(409, early.Status);
 
-        f.Clock.Now = Local(to.AddDays(1), 0, 0); // the month is over
+        Assert.False((await f.Payroll.RunAsync(f.Hr, run.Run.Id, default)).Run.NeedsRecalculation); // still inside the month
+
+        f.Clock.Now = Local(to.AddDays(1), 0, 0); // the month is over; the draft was calculated inside it
+        run = await f.Payroll.RunAsync(f.Hr, run.Run.Id, default);
+        Assert.True(run.Run.NeedsRecalculation);
+        var stale = await Assert.ThrowsAsync<PeopleFailure>(() => f.Payroll.TransitionAsync(f.Hr, run.Run.Id, "Submit", new(run.Run.Version), default));
+        Assert.Equal(("payroll_recalculation_required", 409), (stale.Code, stale.Status));
         run = await f.Payroll.RecalculateAsync(f.Hr, run.Run.Id, new(run.Run.Version), default);
         Assert.True(run.Run.MonthEnded);
+        Assert.False(run.Run.NeedsRecalculation);
         run = await f.Payroll.TransitionAsync(f.Hr, run.Run.Id, "Submit", new(run.Run.Version), default);
 
         f.Clock.Now = Local(to, 12, 0); // a clock that has gone back still cannot approve an open month

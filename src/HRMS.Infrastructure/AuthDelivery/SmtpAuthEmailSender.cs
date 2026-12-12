@@ -36,6 +36,9 @@ public interface IAuthEmailSender
 
 public sealed class SmtpAuthEmailSender(IOptions<SmtpOptions> options, IHostEnvironment environment) : IAuthEmailSender
 {
+    // The organization runs on Nepal time (UTC+05:45, no daylight saving).
+    private static readonly TimeSpan NepalOffset = new(5, 45, 0);
+
     public async Task SendAsync(AuthEmailPayload payload, CancellationToken cancellationToken)
     {
         var settings = options.Value;
@@ -60,7 +63,7 @@ public sealed class SmtpAuthEmailSender(IOptions<SmtpOptions> options, IHostEnvi
         message.MessageId = $"{payload.ChallengeId:N}@hrms.local";
         message.Body = new TextPart("plain")
         {
-            Text = $"Your sign-in code is {payload.Code}. It expires at {payload.ExpiresAtUtc:HH:mm:ss} UTC and can be used once. If you did not request this code, ignore this message."
+            Text = $"Your sign-in code is {payload.Code}. It expires at {payload.ExpiresAtUtc + NepalOffset:HH:mm:ss} Nepal time and can be used once. If you did not request this code, ignore this message."
         };
         await client.SendAsync(message, timeout.Token);
         await client.DisconnectAsync(true, timeout.Token);

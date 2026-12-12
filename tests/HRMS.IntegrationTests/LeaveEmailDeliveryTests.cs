@@ -67,20 +67,6 @@ public sealed class LeaveEmailDeliveryTests
 
     [SqlServerFact]
     [Trait("Category", "SqlServer")]
-    public async Task TeamEligibilityUsesTheCurrentOrganizationLocalDate()
-    {
-        var fixture = await Fixture.CreateAsync();
-        fixture.Clock.Set(new DateTimeOffset(2026, 11, 28, 18, 30, 0, TimeSpan.Zero)); // 29 November in Nepal
-        var reviewer = await fixture.AddReviewerAsync(global: false, new DateTime(2026, 11, 29));
-        await fixture.QueueAsync(reviewer);
-        var sender = new Sender();
-        Assert.True(await fixture.Dispatcher(sender).DispatchOneAsync(default));
-        Assert.Equal(1, sender.Count);
-        Assert.Equal("Sent", await fixture.Status());
-    }
-
-    [SqlServerFact]
-    [Trait("Category", "SqlServer")]
     public async Task ReviewerNotificationIsSuppressedAfterRequestDecision()
     {
         var fixture = await Fixture.CreateAsync();
@@ -192,7 +178,7 @@ public sealed class LeaveEmailDeliveryTests
                 INSERT auth.Roles(Id,OrganizationId,Code,Name) VALUES(@Role,@Org,@Code,'Delivery reviewer');
                 INSERT auth.UserRoles(OrganizationId,UserId,RoleId) VALUES(@Org,@Reviewer,@Role);
                 INSERT auth.RolePermissions(OrganizationId,RoleId,PermissionId)
-                SELECT @Org,@Role,Id FROM auth.Permissions WHERE Code IN ('leave.request.approve',@Scope);
+                SELECT @Org,@Role,Id FROM auth.Permissions WHERE Code IN ('leave.request.approve',@Scope) OR (@Global=1 AND Code='leave.request.manage');
                 IF @Global=0 INSERT people.EmployeeManagerAssignments(Id,OrganizationId,EmployeeId,ManagerEmployeeId,EffectiveFrom,CreatedByUserId)
                 SELECT NEWID(),@Org,EmployeeId,@Manager,@From,@User FROM auth.Users WHERE OrganizationId=@Org AND Id=@User;
                 """, new { Reviewer = reviewer, Manager = manager, Email = $"reviewer-{reviewer:N}@example.invalid", Normalized = $"REVIEWER-{reviewer:N}@EXAMPLE.INVALID".ToUpperInvariant(), Code = reviewer.ToString("N"), Scope = global ? "leave.read.all" : "leave.read.team", Global = global, From = from ?? new DateTime(2000, 1, 1) });

@@ -1,5 +1,6 @@
 using HRMS.Infrastructure.AuthDelivery;
 using HRMS.Infrastructure.Authentication;
+using HRMS.Infrastructure.CorrectionNotifications;
 using HRMS.Infrastructure.Database;
 using HRMS.Infrastructure.LeaveNotifications;
 using HRMS.Infrastructure.Telemetry;
@@ -27,6 +28,8 @@ builder.Services.AddOptions<LeaveNotificationOptions>().BindConfiguration("Leave
     .Validate(value => value.IsValid(builder.Environment.IsDevelopment()), "Leave notification configuration is missing or invalid.").ValidateOnStart();
 builder.Services.AddSingleton<ILeaveEmailSender, SmtpLeaveEmailSender>();
 builder.Services.AddSingleton<LeaveEmailDispatcher>();
+builder.Services.AddSingleton<ICorrectionEmailSender, SmtpCorrectionEmailSender>();
+builder.Services.AddSingleton<CorrectionEmailDispatcher>();
 builder.Services.AddHostedService<EmailDeliveryWorker>();
 using var host = builder.Build();
 await host.RunAsync();

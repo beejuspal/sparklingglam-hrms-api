@@ -122,8 +122,9 @@ public sealed partial class PeopleService(SqlConnectionFactory connections, IOpt
         await using var tx = await c.BeginTransactionAsync(global::System.Data.IsolationLevel.Serializable, ct);
         var total = await c.ExecuteScalarAsync<int>(Cmd($"SELECT COUNT(*) FROM people.Employees e WHERE {where};", args, tx, ct));
         var rows = await c.QueryAsync<EmployeeRow>(Cmd($"SELECT {string.Join(',', EmployeeColumns.Split(',').Select(column => "e." + column))} FROM people.Employees e WHERE {where} ORDER BY e.EmployeeCode,e.Id OFFSET @Skip ROWS FETCH NEXT @Size ROWS ONLY;", args, tx, ct));
+        var deactivated = await DeactivatedAsync(c, me, tx, ct);
         await tx.CommitAsync(ct);
-        return new(rows.Select(row => row.ToItem(Can(me, "employees.read") || row.Id == me.EmployeeId)).ToArray(), total, page, size);
+        return new(rows.Select(row => row.ToItem(Can(me, "employees.read") || row.Id == me.EmployeeId) with { SignInDeactivated = deactivated.Contains(row.Id) }).ToArray(), total, page, size);
     }
 
     public async Task<EmployeeItem> GetEmployeeAsync(MeResponse me, Guid id, CancellationToken ct)
@@ -136,8 +137,15 @@ public sealed partial class PeopleService(SqlConnectionFactory connections, IOpt
             var today = await TodayAsync(c, null, ct);
             if (!await c.ExecuteScalarAsync<bool>(Cmd("SELECT CONVERT(bit,CASE WHEN EXISTS(SELECT 1 FROM people.EmployeeManagerAssignments WHERE OrganizationId=@Org AND EmployeeId=@Id AND ManagerEmployeeId=@Self AND EffectiveFrom<=@Today AND (EffectiveTo IS NULL OR EffectiveTo>@Today)) THEN 1 ELSE 0 END);", new { Org, Id = id, Self = me.EmployeeId, Today = today }, null, ct))) throw PeopleFailure.Missing();
         }
-        return row.ToItem(Can(me, "employees.read") || me.EmployeeId == id);
+        var deactivated = await DeactivatedAsync(c, me, null, ct);
+        return row.ToItem(Can(me, "employees.read") || me.EmployeeId == id) with { SignInDeactivated = deactivated.Contains(id) };
     }
+
+    /// <summary>Employees whose account a SuperAdmin deactivated (Blocked). Shown only to people who read every employee.</summary>
+    private async Task<HashSet<Guid>> DeactivatedAsync(SqlConnection c, MeResponse me, DbTransaction? tx, CancellationToken ct)
+        => Can(me, "employees.read")
+            ? (await c.QueryAsync<Guid>(Cmd("SELECT EmployeeId FROM auth.Users WHERE OrganizationId=@Org AND Status='Blocked' AND EmployeeId IS NOT NULL;", new { Org }, tx, ct))).ToHashSet()
+            : [];
 
     public async Task<EmployeeItem> SaveEmployeeAsync(Guid? id, EmployeeInput input, Guid actor, CancellationToken ct)
     {

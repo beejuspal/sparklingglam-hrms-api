@@ -34,11 +34,11 @@ public sealed partial class SimpleLeaveService
         foreach (var day in resolved.Quote.Days)
             if (await c.ExecuteScalarAsync<int>(Cmd("SELECT COUNT(*) FROM [leave].SimpleRequestDays WHERE OrganizationId=@Org AND EmployeeId=@Employee AND BusinessDate=@Date AND IsBlocking=1 AND (DayPart='Full' OR @Part='Full' OR DayPart=@Part);", new { Org, Employee = employee, Date = Date(day.Date), Part = day.DayPart }, tx, ct)) > 0)
                 throw PeopleFailure.Conflict("The requested dates overlap a pending or approved full/half-day leave request.");
-        var id = Guid.NewGuid(); var manager = resolved.Reviewers.Where(row => row.IsManager).Select(row => (Guid?)row.Id).FirstOrDefault();
+        var id = Guid.NewGuid();
         await c.ExecuteAsync(Cmd("""
             INSERT [leave].SimpleRequests(Id,OrganizationId,EmployeeId,LeaveTypeId,StartDate,EndDate,DayPart,RequestedDays,WorkingDays,Reason,Status,AssignedApproverUserId,AttachmentId,WarningsJson,IdempotencyKey,PayloadHash,CreatedAtUtc,UpdatedAtUtc)
-            VALUES(@Id,@Org,@Employee,@Type,@From,@To,@Part,@Requested,@Working,@Reason,'Pending',@Manager,@Attachment,@Warnings,@Key,@Payload,@Now,@Now);
-            """, new { Id = id, Org, Employee = employee, Type = input.LeaveTypeId, From = Date(input.StartDate), To = Date(input.EndDate), Part = input.DayPart, Requested = resolved.Quote.RequestedDays, Working = resolved.Quote.WorkingDays, Reason = reason, Manager = manager, Attachment = input.AttachmentId, Warnings = JsonSerializer.Serialize(resolved.Quote.Warnings, Json), Key = key, Payload = payload, Now }, tx, ct));
+            VALUES(@Id,@Org,@Employee,@Type,@From,@To,@Part,@Requested,@Working,@Reason,'Pending',NULL,@Attachment,@Warnings,@Key,@Payload,@Now,@Now);
+            """, new { Id = id, Org, Employee = employee, Type = input.LeaveTypeId, From = Date(input.StartDate), To = Date(input.EndDate), Part = input.DayPart, Requested = resolved.Quote.RequestedDays, Working = resolved.Quote.WorkingDays, Reason = reason, Attachment = input.AttachmentId, Warnings = JsonSerializer.Serialize(resolved.Quote.Warnings, Json), Key = key, Payload = payload, Now }, tx, ct));
         for (var index = 0; index < resolved.Quote.Days.Length; index++)
         {
             var day = resolved.Quote.Days[index];
@@ -57,15 +57,14 @@ public sealed partial class SimpleLeaveService
             "own" when OwnRead(me) && me.EmployeeId.HasValue => "r.EmployeeId=@Employee",
             "all" when GlobalRead(me) => "1=1",
             "team" when Can(me, "leave.read.team") && me.EmployeeId.HasValue => TeamPredicate,
-            "assigned" when Can(me, "leave.request.approve") && GlobalRead(me) => "r.EmployeeId<>COALESCE(@Employee,'00000000-0000-0000-0000-000000000000') AND NOT EXISTS(SELECT 1 FROM people.Employees owner WHERE owner.OrganizationId=r.OrganizationId AND owner.Id=r.EmployeeId AND owner.UserId=@User)",
-            "assigned" when Can(me, "leave.request.approve") && Can(me, "leave.read.team") && me.EmployeeId.HasValue => TeamPredicate + " AND r.EmployeeId<>@Employee",
+            "assigned" when Can(me, "leave.request.approve") && Can(me, "leave.request.manage") => "r.EmployeeId<>COALESCE(@Employee,'00000000-0000-0000-0000-000000000000') AND NOT EXISTS(SELECT 1 FROM people.Employees owner WHERE owner.OrganizationId=r.OrganizationId AND owner.Id=r.EmployeeId AND owner.UserId=@User)",
             _ => throw new PeopleFailure("forbidden", 403, "You do not have access to this leave view.")
         };
         await using var c = await connections.OpenAsync(ct); await using var tx = await c.BeginTransactionAsync(ct); await GateAsync(c, tx, ct);
         var args = new { Org, Employee = me.EmployeeId, User = me.Id, Today = await TodayAsync(c, tx, ct), Status = status, Skip = (page - 1) * size, Size = size };
         var count = await c.ExecuteScalarAsync<int>(Cmd($"SELECT COUNT(*) FROM {RequestJoin} WHERE r.OrganizationId=@Org AND ({predicate}) AND (@Status IS NULL OR r.Status=@Status);", args, tx, ct));
         var rows = (await c.QueryAsync<RequestRow>(Cmd($"SELECT {Columns} FROM {RequestJoin} WHERE r.OrganizationId=@Org AND ({predicate}) AND (@Status IS NULL OR r.Status=@Status) ORDER BY r.CreatedAtUtc DESC,r.Id OFFSET @Skip ROWS FETCH NEXT @Size ROWS ONLY;", args, tx, ct))).ToArray();
-        var items = rows.Select(row => row.Item(GlobalRead(me) || (row.EmployeeId == me.EmployeeId && OwnRead(me)) || (Can(me, "leave.request.approve") && scope is "team" or "assigned"))).ToArray();
+        var items = rows.Select(row => row.Item(GlobalRead(me) || (row.EmployeeId == me.EmployeeId && OwnRead(me)))).ToArray();
         await tx.CommitAsync(ct); return new(items, count, page, size);
     }
 

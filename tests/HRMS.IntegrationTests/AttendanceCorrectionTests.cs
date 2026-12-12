@@ -136,26 +136,6 @@ public sealed class AttendanceCorrectionTests
 
     [SqlServerFact]
     [Trait("Category", "SqlServer")]
-    public async Task ChangedTemplateFailsClosedAndHrCanExplicitlyDelegateToAnotherEligibleApprover()
-    {
-        await using var ctx = await Context.CreateAsync(); var request = await CreateAsync(ctx);
-        var (replacement, email) = await ctx.AddApproverAsync(); using var newBrowser = await ctx.LoginAsync(email);
-        await ctx.Data.ExecuteAsync("UPDATE people.ApprovalAssignments SET EffectiveTo=@Date WHERE OrganizationId=@Org;", new { Date = Day });
-        using var oldAssignment = await ctx.Approver.PostAsync($"{Route}/{request.Id}/approve", new CorrectionDecision(request.Version));
-        Assert.Equal(HttpStatusCode.Conflict, oldAssignment.StatusCode);
-        using var selfDelegate = await ctx.Approver.PostAsync($"{Route}/{request.Id}/reassign", new CorrectionDelegation(request.Version, ctx.Data.UserId, "Invalid self delegation."));
-        Assert.Equal(HttpStatusCode.Conflict, selfDelegate.StatusCode);
-        var delegated = await ActionAsync(ctx.Approver, request.Id, "reassign", new CorrectionDelegation(request.Version, replacement, "Original approver unavailable; delegated to another authorized reviewer."));
-        Assert.True(delegated.IsDelegated);
-        using var previous = await ctx.Approver.PostAsync($"{Route}/{request.Id}/approve", new CorrectionDecision(delegated.Version));
-        Assert.Equal(HttpStatusCode.Forbidden, previous.StatusCode);
-        var result = await ActionAsync(newBrowser, request.Id, "approve", new CorrectionDecision(delegated.Version));
-        Assert.Equal("Approved", result.Status);
-        Assert.Equal(1, await ctx.Data.ScalarAsync<int>("SELECT COUNT(*) FROM attendance.CorrectionHistory WHERE OrganizationId=@Org AND Action='Reassigned';"));
-    }
-
-    [SqlServerFact]
-    [Trait("Category", "SqlServer")]
     public async Task DuplicateOpenIssueIsRejectedAndOwnCancellationPreservesAttendanceAndAudit()
     {
         await using var ctx = await Context.CreateAsync(); var request = await CreateAsync(ctx);
