@@ -19,7 +19,7 @@ public sealed partial class PayrollService
         (SELECT COALESCE(SUM(l.Gross),0) FROM payroll.RunLines l WHERE l.OrganizationId=r.OrganizationId AND l.RunId=r.Id) TotalGross,
         (SELECT COALESCE(SUM(l.Net),0) FROM payroll.RunLines l WHERE l.OrganizationId=r.OrganizationId AND l.RunId=r.Id) TotalNet
         """;
-    private const string LineColumns = "l.Id,l.EmployeeId,e.EmployeeCode,e.FirstName+' '+e.LastName EmployeeName,l.PaidDays,l.AbsentDays,l.UnpaidLeaveDays,l.BasicMonthly,l.EarnedBasic,l.Allowances,l.IncludeFestival,l.FestivalAmount,l.Festival,l.Gross,l.SsfEmployee,l.SsfEmployer,l.Cit,l.Tds,l.OtherDeductions,l.TotalDeductions,l.Net,l.ItemsJson,l.WarningsJson";
+    private const string LineColumns = "l.Id,l.EmployeeId,e.EmployeeCode,e.FirstName+' '+e.LastName EmployeeName,l.PaidDays,l.AbsentDays,l.UnpaidLeaveDays,l.BasicMonthly,l.EarnedBasic,l.Allowances,l.IncludeFestival,l.FestivalAmount,l.Festival,l.Gross,l.SsfEmployee,l.SsfEmployer,l.Cit,l.Tds,l.OtherDeductions,l.TotalDeductions,l.Net,l.ItemsJson,l.WarningsJson,l.AdjustmentDays,l.AdjustmentReason";
     private const string LineJoin = "payroll.RunLines l JOIN people.Employees e ON e.OrganizationId=l.OrganizationId AND e.Id=l.EmployeeId";
 
     public async Task<PayrollRunItem[]> RunsAsync(MeResponse me, CancellationToken ct)
@@ -88,6 +88,49 @@ public sealed partial class PayrollService
         await tx.CommitAsync(ct); return result;
     }
 
+    public async Task<GoLiveItem> GoLiveAsync(MeResponse me, CancellationToken ct)
+    {
+        Require(me, "salary.manage", "payroll.approve");
+        await using var c = await connections.OpenAsync(ct);
+        var date = await c.ExecuteScalarAsync<DateTime?>(new CommandDefinition("SELECT GoLiveDate FROM org.Organizations WHERE Id=@Org;", new { Org }, cancellationToken: ct));
+        return new GoLiveItem(date?.ToString("yyyy-MM-dd"));
+    }
+
+    /// <summary>Sets the day the organization started using the system. Refused once a run has been submitted, because earlier runs were calculated with the old date.</summary>
+    public async Task<GoLiveItem> SetGoLiveAsync(MeResponse me, GoLiveInput input, CancellationToken ct)
+    {
+        Require(me, "salary.manage");
+        DateTime? date = null;
+        if (!string.IsNullOrWhiteSpace(input.Date))
+        {
+            if (!DateOnly.TryParseExact(input.Date, "yyyy-MM-dd", out var parsed) || parsed.Year < 2020 || parsed.Year > 2100) throw PeopleFailure.Invalid();
+            date = parsed.ToDateTime(TimeOnly.MinValue);
+        }
+        await using var c = await connections.OpenAsync(ct); await using var tx = await c.BeginTransactionAsync(ct);
+        if (await c.ExecuteScalarAsync<int>(Cmd("SELECT COUNT(*) FROM payroll.Runs WHERE OrganizationId=@Org AND Status<>'Draft';", new { Org }, tx, ct)) > 0)
+            throw PeopleFailure.Conflict("The go-live date can't change after a payroll run has been submitted or approved.");
+        await c.ExecuteAsync(Cmd("UPDATE org.Organizations SET GoLiveDate=@Date WHERE Id=@Org;", new { Org, Date = date }, tx, ct));
+        await tx.CommitAsync(ct);
+        return new GoLiveItem(date?.ToString("yyyy-MM-dd"));
+    }
+
+    public async Task<PayrollRunDetail> AdjustPaidDaysAsync(MeResponse me, Guid id, Guid employee, PaidDaysAdjustmentInput input, CancellationToken ct)
+    {
+        Require(me, "salary.manage");
+        var reason = Text(input.Reason, 500, required: input.Days != 0);
+        if (input.Days is < -31 or > 31 || input.Days * 2 != decimal.Round(input.Days * 2)) throw PeopleFailure.Invalid();
+        await using var c = await connections.OpenAsync(ct); await using var tx = await c.BeginTransactionAsync(ct);
+        var run = await LockedRunAsync(c, tx, id, input.Version, ct);
+        if (run.Status != "Draft") throw PeopleFailure.Conflict("Paid days can only be adjusted while the payroll run is a draft.");
+        var changed = await c.ExecuteAsync(Cmd("UPDATE payroll.RunLines SET AdjustmentDays=@Days,AdjustmentReason=@Reason WHERE OrganizationId=@Org AND RunId=@Run AND EmployeeId=@Employee;",
+            new { Org, Run = id, Employee = employee, input.Days, Reason = input.Days == 0 ? null : reason }, tx, ct));
+        if (changed == 0) throw PeopleFailure.Missing();
+        await CalculateAsync(c, tx, id, ct);
+        await HistoryAsync(c, tx, id, me.Id, "PaidDaysAdjusted", input.Days == 0 ? "Adjustment removed" : $"{input.Days:+0.#;-0.#} day(s): {reason}", ct);
+        var result = await DetailAsync(c, tx, id, ct);
+        await tx.CommitAsync(ct); return result;
+    }
+
     public async Task<PayrollRunDetail> TransitionAsync(MeResponse me, Guid id, string action, PayrollRunAction input, CancellationToken ct)
     {
         var remarks = Text(input.Remarks, 2000, required: action == "Reject");
@@ -133,7 +176,7 @@ public sealed partial class PayrollService
         var settingsItem = await LoadSettingsAsync(c, tx, run.FiscalYear, ct);
         if (settingsItem.SettingsFromFiscalYear is null) throw PeopleFailure.Conflict($"Save payroll settings (SSF rates) for FY {NepalFiscalYear.Label(run.FiscalYear)} before running payroll.");
         var settings = new PayrollSettings(settingsItem.SsfEmployeeRate, settingsItem.SsfEmployerRate, settingsItem.SsfExemptsFirstSlab, settingsItem.RetirementDeductionCap);
-        var festival = (await c.QueryAsync<(Guid EmployeeId, bool Include, decimal? Amount)>(Cmd("SELECT EmployeeId,IncludeFestival,FestivalAmount FROM payroll.RunLines WHERE OrganizationId=@Org AND RunId=@Id;", new { Org, Id = id }, tx, ct)))
+        var festival = (await c.QueryAsync<(Guid EmployeeId, bool Include, decimal? Amount, decimal AdjustmentDays, string? AdjustmentReason)>(Cmd("SELECT EmployeeId,IncludeFestival,FestivalAmount,AdjustmentDays,AdjustmentReason FROM payroll.RunLines WHERE OrganizationId=@Org AND RunId=@Id;", new { Org, Id = id }, tx, ct)))
             .ToDictionary(row => row.EmployeeId);
         await c.ExecuteAsync(Cmd("DELETE payroll.RunLines WHERE OrganizationId=@Org AND RunId=@Id;", new { Org, Id = id }, tx, ct));
 
@@ -151,12 +194,14 @@ public sealed partial class PayrollService
         var slabs = (await c.QueryAsync<SlabRow>(Cmd("SELECT TaxStatus,UpperLimit,Rate FROM payroll.TaxSlabs WHERE OrganizationId=@Org AND FiscalYear=@Year ORDER BY TaxStatus,SortOrder;", new { Org, Year = run.FiscalYear }, tx, ct)))
             .GroupBy(row => row.TaxStatus).ToDictionary(group => group.Key, group => group.Select(row => new TaxSlab(row.UpperLimit, row.Rate)).ToArray());
         var today = await TodayAsync(c, tx, ct);
+        var goLive = await c.ExecuteScalarAsync<DateTime?>(Cmd("SELECT GoLiveDate FROM org.Organizations WHERE Id=@Org;", new { Org }, tx, ct));
         await SchedulingGate.LockReadAsync(c, tx, Org, ct);
 
         var runWarnings = new List<string>();
         if (slabs.Count == 0) runWarnings.Add($"No income tax slabs are configured for FY {NepalFiscalYear.Label(run.FiscalYear)}, so TDS is 0 for everyone.");
         var missing = employees.Where(employee => !structures.ContainsKey(employee.Id)).Select(employee => employee.EmployeeCode).ToArray();
         if (missing.Length > 0) runWarnings.Add($"No salary structure, not included: {string.Join(", ", missing)}.");
+        if (goLive is { } live && live > from && live <= to) runWarnings.Add($"Days before the go-live date ({live:yyyy-MM-dd} AD) are not counted. Use Adjust paid days on each line for the earlier days of this month.");
         if (to >= today) runWarnings.Add("This month has not ended. Future working days are counted as paid; recalculate after the month ends.");
 
         foreach (var employee in employees.Where(employee => structures.ContainsKey(employee.Id)))
@@ -177,7 +222,7 @@ public sealed partial class PayrollService
             for (var date = from; date <= to; date = date.AddDays(1))
             {
                 var kind = calendar.TryGetValue(date, out var value) ? value : ("Unconfigured", null);
-                var employed = date >= employee.JoiningDate && (employee.LeavingDate is null || date <= employee.LeavingDate);
+                var employed = date >= employee.JoiningDate && (goLive is null || date >= goLive) && (employee.LeavingDate is null || date <= employee.LeavingDate);
                 var record = attended.TryGetValue((employee.Id, date), out var complete) ? complete : (bool?)null;
                 var leaveUnits = leave.GetValueOrDefault((employee.Id, date));
                 // A session still open today is not penalised; an unclosed session on a past day is.
@@ -190,24 +235,26 @@ public sealed partial class PayrollService
             if (paid.UnpaidLeaveDays > 0) warnings.Add($"{paid.UnpaidLeaveDays:0.#} day(s) of approved unpaid leave are not paid.");
             if (paid.UnconfiguredDays > 0) warnings.Add($"{paid.UnconfiguredDays} day(s) have no confirmed work calendar and were counted as paid.");
             var choice = festival.GetValueOrDefault(employee.Id);
+            var paidDays = Math.Clamp(paid.PaidDays + choice.AdjustmentDays, 0m, run.MonthDays);
+            if (choice.AdjustmentDays != 0) warnings.Add($"HR adjusted paid days by {choice.AdjustmentDays:+0.#;-0.#}: {choice.AdjustmentReason}");
             var festivalAmount = choice.Include ? choice.Amount ?? structure.BasicMonthly : (decimal?)null;
-            var result = PayrollCalculator.Calculate(new(run.MonthDays, paid.PaidDays, structure.BasicMonthly,
+            var result = PayrollCalculator.Calculate(new(run.MonthDays, paidDays, structure.BasicMonthly,
                 structure.Allowances.Select(item => new PayComponent(item.Name, item.Amount)).ToArray(),
                 structure.Deductions.Select(item => new PayComponent(item.Name, item.Amount)).ToArray(),
                 structure.SsfEnrolled, structure.CitMonthly, festivalAmount, slabs.GetValueOrDefault(structure.TaxStatus) ?? [], settings));
             warnings.AddRange(result.Warnings);
             await c.ExecuteAsync(Cmd("""
                 INSERT payroll.RunLines(Id,OrganizationId,RunId,EmployeeId,StructureId,PaidDays,AbsentDays,UnpaidLeaveDays,BasicMonthly,EarnedBasic,Allowances,IncludeFestival,FestivalAmount,Festival,Gross,
-                    SsfEmployee,SsfEmployer,Cit,Tds,OtherDeductions,TotalDeductions,Net,ItemsJson,WarningsJson)
+                    SsfEmployee,SsfEmployer,Cit,Tds,OtherDeductions,TotalDeductions,Net,ItemsJson,WarningsJson,AdjustmentDays,AdjustmentReason)
                 VALUES(NEWID(),@Org,@Run,@Employee,@Structure,@Paid,@Absent,@UnpaidLeave,@Basic,@EarnedBasic,@Allowances,@Include,@FestivalAmount,@Festival,@Gross,
-                    @SsfEmployee,@SsfEmployer,@Cit,@Tds,@Other,@Total,@Net,@Items,@Warnings);
+                    @SsfEmployee,@SsfEmployer,@Cit,@Tds,@Other,@Total,@Net,@Items,@Warnings,@AdjustmentDays,@AdjustmentReason);
                 """, new
             {
                 Org,
                 Run = id,
                 Employee = employee.Id,
                 Structure = structure.Id,
-                Paid = paid.PaidDays,
+                Paid = paidDays,
                 Absent = paid.AbsentDays,
                 UnpaidLeave = paid.UnpaidLeaveDays,
                 Basic = structure.BasicMonthly,
@@ -225,7 +272,9 @@ public sealed partial class PayrollService
                 Total = result.TotalDeductions,
                 result.Net,
                 Items = JsonSerializer.Serialize(result.Lines, Json),
-                Warnings = JsonSerializer.Serialize(warnings, Json)
+                Warnings = JsonSerializer.Serialize(warnings, Json),
+                choice.AdjustmentDays,
+                choice.AdjustmentReason
             }, tx, ct));
         }
         await c.ExecuteAsync(Cmd("UPDATE payroll.Runs SET WarningsJson=@Warnings,CalculatedAtUtc=@Now,UpdatedAtUtc=@Now WHERE OrganizationId=@Org AND Id=@Id;", new { Org, Id = id, Warnings = JsonSerializer.Serialize(runWarnings, Json), Now }, tx, ct));
@@ -299,7 +348,9 @@ public sealed partial class PayrollService
         public decimal TotalDeductions { get; set; }
         public decimal Net { get; set; }
         public string ItemsJson { get; set; } = "[]"; public string WarningsJson { get; set; } = "[]";
+        public decimal AdjustmentDays { get; set; }
+        public string? AdjustmentReason { get; set; }
         public PayrollLineItem Item() => new(Id, EmployeeId, EmployeeCode, EmployeeName, PaidDays, AbsentDays, BasicMonthly, EarnedBasic, Allowances, IncludeFestival, FestivalAmount, Festival, Gross,
-            SsfEmployee, SsfEmployer, Cit, Tds, OtherDeductions, TotalDeductions, Net, JsonSerializer.Deserialize<PayLine[]>(ItemsJson, Json) ?? [], JsonSerializer.Deserialize<string[]>(WarningsJson, Json) ?? [], UnpaidLeaveDays);
+            SsfEmployee, SsfEmployer, Cit, Tds, OtherDeductions, TotalDeductions, Net, JsonSerializer.Deserialize<PayLine[]>(ItemsJson, Json) ?? [], JsonSerializer.Deserialize<string[]>(WarningsJson, Json) ?? [], UnpaidLeaveDays, AdjustmentDays, AdjustmentReason);
     }
 }

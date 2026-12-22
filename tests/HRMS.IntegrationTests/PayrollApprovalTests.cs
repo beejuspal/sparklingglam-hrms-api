@@ -148,6 +148,35 @@ public sealed class PayrollApprovalTests
 
     [SqlServerFact]
     [Trait("Category", "SqlServer")]
+    public async Task PaidDaysAdjustmentSurvivesRecalculationAndTheGoLiveDateLocksAfterSubmit()
+    {
+        var f = await Fixture.CreateAsync();
+        Assert.Null((await f.Payroll.GoLiveAsync(f.Hr, default)).Date);
+        Assert.Equal(400, (await Assert.ThrowsAsync<PeopleFailure>(() => f.Payroll.SetGoLiveAsync(f.Hr, new("not-a-date"), default))).Status);
+        Assert.Equal(403, (await Assert.ThrowsAsync<PeopleFailure>(() => f.Payroll.SetGoLiveAsync(f.Staff, new("2026-01-01"), default))).Status);
+        Assert.Equal("2026-01-01", (await f.Payroll.SetGoLiveAsync(f.Hr, new("2026-01-01"), default)).Date);
+
+        var run = await f.Payroll.CreateRunAsync(f.Hr, new(Year, Month), default);
+        var before = run.Lines.Single().PaidDays;
+        Assert.True(before >= 1);
+        Assert.Equal(400, (await Assert.ThrowsAsync<PeopleFailure>(() => f.Payroll.AdjustPaidDaysAsync(f.Hr, run.Run.Id, f.Employee, new(run.Run.Version, -1, " "), default))).Status);
+        Assert.Equal(400, (await Assert.ThrowsAsync<PeopleFailure>(() => f.Payroll.AdjustPaidDaysAsync(f.Hr, run.Run.Id, f.Employee, new(run.Run.Version, -1.3m, "x"), default))).Status);
+        run = await f.Payroll.AdjustPaidDaysAsync(f.Hr, run.Run.Id, f.Employee, new(run.Run.Version, -1, "Joined after the first day"), default);
+        Assert.Equal(before - 1, run.Lines.Single().PaidDays);
+        Assert.Equal(-1, run.Lines.Single().AdjustmentDays);
+        run = await f.Payroll.RecalculateAsync(f.Hr, run.Run.Id, new(run.Run.Version), default);
+        Assert.Equal(before - 1, run.Lines.Single().PaidDays);
+        Assert.Contains(run.History, item => item.Action == "PaidDaysAdjusted");
+        run = await f.Payroll.AdjustPaidDaysAsync(f.Hr, run.Run.Id, f.Employee, new(run.Run.Version, 0, null), default);
+        Assert.Equal(before, run.Lines.Single().PaidDays);
+
+        run = await f.Payroll.TransitionAsync(f.Hr, run.Run.Id, "Submit", new(run.Run.Version), default);
+        Assert.Equal(409, (await Assert.ThrowsAsync<PeopleFailure>(() => f.Payroll.AdjustPaidDaysAsync(f.Hr, run.Run.Id, f.Employee, new(run.Run.Version, -1, "late"), default))).Status);
+        Assert.Equal(409, (await Assert.ThrowsAsync<PeopleFailure>(() => f.Payroll.SetGoLiveAsync(f.Hr, new("2026-02-01"), default))).Status);
+    }
+
+    [SqlServerFact]
+    [Trait("Category", "SqlServer")]
     public async Task PaymentDetailsAreValidatedSavedAndShownOnlyToHrAndTheEmployee()
     {
         var f = await Fixture.CreateAsync();

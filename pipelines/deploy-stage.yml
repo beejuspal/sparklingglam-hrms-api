@@ -1,0 +1,69 @@
+# One deployment stage: apply database migrations, deploy the package, check the site.
+# The variable group supplies AppName, SiteUrl, MigrationDatabase and the secret MigrationConnectionString.
+parameters:
+  - name: stage
+    type: string
+  - name: displayName
+    type: string
+  - name: dependsOn
+    type: string
+  - name: environment
+    type: string
+  - name: variableGroup
+    type: string
+  - name: serviceConnection
+    type: string
+
+stages:
+  - stage: ${{ parameters.stage }}
+    displayName: ${{ parameters.displayName }}
+    dependsOn: ${{ parameters.dependsOn }}
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+    variables:
+      - group: ${{ parameters.variableGroup }}
+    jobs:
+      - deployment: deploy
+        timeoutInMinutes: 30
+        # Approvals for Prod are set on the environment in Azure DevOps, not here.
+        environment: ${{ parameters.environment }}
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - download: current
+                  artifact: app
+                - download: current
+                  artifact: migrator
+                - task: UseDotNet@2
+                  inputs:
+                    packageType: runtime
+                    version: '10.0.x'
+                - pwsh: |
+                    if (-not $env:ConnectionStrings__Migrations -or $env:ConnectionStrings__Migrations -like '$(*') {
+                      Write-Host '##vso[task.logissue type=warning]MigrationConnectionString is not set. Apply migrations by hand before this deployment.'
+                      exit 0
+                    }
+                    dotnet "$(Pipeline.Workspace)/migrator/HRMS.DbMigrator.dll" --apply
+                    exit $LASTEXITCODE
+                  displayName: Apply database migrations
+                  env:
+                    ConnectionStrings__Migrations: $(MigrationConnectionString)
+                    HRMS_MIGRATION_DATABASE: $(MigrationDatabase)
+                - task: AzureWebApp@1
+                  displayName: Deploy to App Service
+                  inputs:
+                    azureSubscription: ${{ parameters.serviceConnection }}
+                    appType: webApp
+                    appName: $(AppName)
+                    package: $(Pipeline.Workspace)/app/hrms-appservice.zip
+                    deploymentMethod: zipDeploy
+                - pwsh: |
+                    foreach ($attempt in 1..12) {
+                      $response = Invoke-WebRequest "$('$(SiteUrl)'.TrimEnd('/'))/health/ready" -SkipHttpErrorCheck -TimeoutSec 30 -ErrorAction SilentlyContinue
+                      if ($response.StatusCode -eq 200) { Write-Host 'The site is ready.'; exit 0 }
+                      Write-Host "Attempt ${attempt}: status $($response.StatusCode)"
+                      Start-Sleep -Seconds 10
+                    }
+                    Write-Host '##vso[task.logissue type=error]Deployed, but /health/ready does not return 200. Check the App Service settings and the database connection.'
+                    exit 1
+                  displayName: Check the site and its database

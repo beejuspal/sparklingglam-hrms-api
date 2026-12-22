@@ -15,9 +15,12 @@ public static class PayrollEndpoints
         group.MapPost("/salary/employees/{id:guid}/structures", async (Guid id, SalaryStructureInput input, HttpContext c, PayrollService s, CancellationToken ct) => Results.Ok(await s.CreateStructureAsync(Me(c), id, input, ct)));
         group.MapGet("/settings/{fiscalYear:int}", async (int fiscalYear, HttpContext c, PayrollService s, CancellationToken ct) => Results.Ok(await s.SettingsAsync(Me(c), fiscalYear, ct)));
         group.MapPost("/settings/{fiscalYear:int}", async (int fiscalYear, PayrollSettingsInput input, HttpContext c, PayrollService s, CancellationToken ct) => Results.Ok(await s.SaveSettingsAsync(Me(c), fiscalYear, input, ct)));
+        group.MapGet("/go-live", async (HttpContext c, PayrollService s, CancellationToken ct) => Results.Ok(await s.GoLiveAsync(Me(c), ct)));
+        group.MapPost("/go-live", async (GoLiveInput input, HttpContext c, PayrollService s, CancellationToken ct) => Results.Ok(await s.SetGoLiveAsync(Me(c), input, ct)));
         group.MapGet("/runs", async (HttpContext c, PayrollService s, CancellationToken ct) => Results.Ok(new { Items = await s.RunsAsync(Me(c), ct) }));
         group.MapPost("/runs", async (PayrollRunCreate input, HttpContext c, PayrollService s, CancellationToken ct) => Results.Ok(await s.CreateRunAsync(Me(c), input, ct)));
         group.MapGet("/runs/{id:guid}", async (Guid id, HttpContext c, PayrollService s, CancellationToken ct) => Results.Ok(await s.RunAsync(Me(c), id, ct)));
+        group.MapPost("/runs/{id:guid}/employees/{employee:guid}/adjustment", async (Guid id, Guid employee, PaidDaysAdjustmentInput input, HttpContext c, PayrollService s, CancellationToken ct) => Results.Ok(await s.AdjustPaidDaysAsync(Me(c), id, employee, input, ct)));
         group.MapGet("/runs/{id:guid}/export", async (Guid id, HttpContext c, PayrollService s, CancellationToken ct) =>
         {
             c.Response.Headers.CacheControl = "private, no-store";

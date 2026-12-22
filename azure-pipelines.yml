@@ -1,0 +1,85 @@
+# Azure DevOps: build once, deploy to UAT-Dev, then (after approval) to Prod.
+# Setup steps are in docs/azure-devops.md. No secrets belong in this file.
+trigger:
+  branches:
+    include: [main]
+
+# A change to main in the web repository also starts this pipeline.
+resources:
+  repositories:
+    - repository: web
+      type: git
+      name: sparklingglam-hrms-web
+      ref: refs/heads/main
+      trigger:
+        branches:
+          include: [main]
+
+pool:
+  vmImage: windows-latest
+
+stages:
+  - stage: Build
+    displayName: Build and test
+    jobs:
+      - job: package
+        timeoutInMinutes: 30
+        steps:
+          - checkout: self
+            path: s/api
+          - checkout: web
+            path: s/web
+          - task: UseDotNet@2
+            inputs:
+              packageType: sdk
+              useGlobalJson: true
+              workingDirectory: $(Pipeline.Workspace)/s/api
+          - task: UseNode@1
+            inputs:
+              version: '24.14.1'
+          - pwsh: |
+              dotnet restore HRMS.slnx --locked-mode
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              dotnet test tests/HRMS.UnitTests --no-restore --configuration Release
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              dotnet test tests/HRMS.ArchitectureTests --no-restore --configuration Release
+              exit $LASTEXITCODE
+            displayName: Test the API
+            workingDirectory: $(Pipeline.Workspace)/s/api
+          - pwsh: |
+              foreach ($step in 'ci', 'run typecheck', 'run lint', 'run test -- --run') {
+                cmd /c "npm $step"
+                if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              }
+            displayName: Check the web app
+            workingDirectory: $(Pipeline.Workspace)/s/web
+          - pwsh: ./scripts/Publish-AzureAppService.ps1 -WebRepository ../web
+            displayName: Build the App Service package
+            workingDirectory: $(Pipeline.Workspace)/s/api
+          - pwsh: |
+              dotnet publish src/HRMS.DbMigrator -c Release -o "$(Build.ArtifactStagingDirectory)/migrator"
+              exit $LASTEXITCODE
+            displayName: Build the database migrator
+            workingDirectory: $(Pipeline.Workspace)/s/api
+          - publish: $(Pipeline.Workspace)/s/api/artifacts/hrms-appservice.zip
+            artifact: app
+          - publish: $(Build.ArtifactStagingDirectory)/migrator
+            artifact: migrator
+
+  - template: pipelines/deploy-stage.yml
+    parameters:
+      stage: UAT_Dev
+      displayName: UAT-Dev
+      dependsOn: Build
+      environment: hrms-uat
+      variableGroup: hrms-uat
+      serviceConnection: hrms-azure-uat
+
+  - template: pipelines/deploy-stage.yml
+    parameters:
+      stage: Prod
+      displayName: Prod
+      dependsOn: UAT_Dev
+      environment: hrms-prod
+      variableGroup: hrms-prod
+      serviceConnection: hrms-azure-prod

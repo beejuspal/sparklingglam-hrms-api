@@ -60,6 +60,7 @@ public sealed class MonthlySummaryService(SqlConnectionFactory connections, IOpt
             WHERE d.OrganizationId=@Org AND r.Status IN ('Approved','Pending') AND d.BusinessDate BETWEEN @From AND @To GROUP BY d.EmployeeId,d.BusinessDate;
             """, new { Org, From = from, To = to }))).ToDictionary(row => (row.EmployeeId, row.Date), row => (row.Paid, row.Unpaid, row.Pending));
 
+        var goLive = await c.ExecuteScalarAsync<DateTime?>(Cmd("SELECT GoLiveDate FROM org.Organizations WHERE Id=@Org;", new { Org }));
         var rows = new List<MonthlySummaryRow>();
         foreach (var employee in employees)
         {
@@ -73,7 +74,7 @@ public sealed class MonthlySummaryService(SqlConnectionFactory connections, IOpt
             var days = new List<PayDay>(); decimal paid = 0, unpaid = 0, pending = 0;
             for (var date = from; date <= to; date = date.AddDays(1))
             {
-                var employed = date >= employee.JoiningDate && (employee.LeavingDate is null || date <= employee.LeavingDate);
+                var employed = date >= employee.JoiningDate && (goLive is null || date >= goLive) && (employee.LeavingDate is null || date <= employee.LeavingDate);
                 var record = attended.TryGetValue((employee.Id, date), out var complete) ? complete : (bool?)null;
                 var units = leave.GetValueOrDefault((employee.Id, date));
                 if (employed) { paid += units.Paid; unpaid += units.Unpaid; pending += units.Pending; }

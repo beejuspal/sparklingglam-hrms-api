@@ -19,12 +19,15 @@ public sealed record PayrollSettingsItem(int FiscalYear, string FiscalYearLabel,
 public sealed record PayrollRunCreate(int BsYear, int BsMonth);
 public sealed record PayrollRunAction(string Version, string? Remarks = null);
 public sealed record FestivalInput(string Version, bool Include, decimal? Amount);
+public sealed record GoLiveInput(string? Date);
+public sealed record GoLiveItem(string? Date);
+public sealed record PaidDaysAdjustmentInput(string Version, decimal Days, string? Reason);
 public sealed record PayrollRunItem(Guid Id, int BsYear, int BsMonth, int FiscalYear, string FromDate, string ToDate, int MonthDays, string Status, string[] Warnings,
     int EmployeeCount, decimal TotalGross, decimal TotalNet, Guid CreatedByUserId, Guid? SubmittedByUserId, DateTime? SubmittedAtUtc,
     Guid? ApprovedByUserId, DateTime? ApprovedAtUtc, DateTime CalculatedAtUtc, string Version, bool MonthEnded, bool NeedsRecalculation);
 public sealed record PayrollLineItem(Guid Id, Guid EmployeeId, string EmployeeCode, string EmployeeName, decimal PaidDays, decimal AbsentDays, decimal BasicMonthly,
     decimal EarnedBasic, decimal Allowances, bool IncludeFestival, decimal? FestivalAmount, decimal Festival, decimal Gross, decimal SsfEmployee, decimal SsfEmployer,
-    decimal Cit, decimal Tds, decimal OtherDeductions, decimal TotalDeductions, decimal Net, PayLine[] Items, string[] Warnings, decimal UnpaidLeaveDays);
+    decimal Cit, decimal Tds, decimal OtherDeductions, decimal TotalDeductions, decimal Net, PayLine[] Items, string[] Warnings, decimal UnpaidLeaveDays, decimal AdjustmentDays = 0, string? AdjustmentReason = null);
 public sealed record PayrollHistoryItem(Guid ActorUserId, string Action, string? Remarks, DateTime CreatedAtUtc);
 public sealed record PayrollRunDetail(PayrollRunItem Run, PayrollLineItem[] Lines, PayrollHistoryItem[] History);
 public sealed record PayslipSummary(Guid LineId, Guid RunId, int BsYear, int BsMonth, string FromDate, string ToDate, decimal Gross, decimal TotalDeductions, decimal Net, DateTime? ApprovedAtUtc);
