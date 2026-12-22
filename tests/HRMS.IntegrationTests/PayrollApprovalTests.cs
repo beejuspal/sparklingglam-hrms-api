@@ -1,4 +1,5 @@
 using Dapper;
+using HRMS.Api.Features.Audit;
 using HRMS.Api.Features.Authentication;
 using HRMS.Api.Features.Leave;
 using HRMS.Api.Features.Payroll;
@@ -118,6 +119,56 @@ public sealed class PayrollApprovalTests
 
     [SqlServerFact]
     [Trait("Category", "SqlServer")]
+    public async Task ApprovalQueuesOnePayslipEmailAndTheCsvExportListsBankDetails()
+    {
+        var f = await Fixture.CreateAsync();
+        await f.SqlAsync("UPDATE people.Employees SET PanNumber='123456789',SsfNumber='555',BankName=N'=Test Bank',BankAccountName=N'Pay Test',BankAccountNumber='0011223344' WHERE OrganizationId=@Org AND Id=@Employee;");
+        var run = await f.Payroll.CreateRunAsync(f.Hr, new(Year, Month), default);
+        run = await f.Payroll.TransitionAsync(f.Hr, run.Run.Id, "Submit", new(run.Run.Version), default);
+        Assert.Equal(0, await f.CountAsync("SELECT COUNT(*) FROM notify.PayslipEmailOutbox WHERE OrganizationId=@Org;"));
+        run = await f.Payroll.TransitionAsync(f.Admin, run.Run.Id, "Approve", new(run.Run.Version), default);
+        Assert.Equal(1, await f.CountAsync("SELECT COUNT(*) FROM notify.PayslipEmailOutbox WHERE OrganizationId=@Org AND Status='Pending';"));
+
+        var file = await f.Payroll.ExportRunAsync(f.Hr, run.Run.Id, default);
+        Assert.Equal("payroll-2082-12.csv", file.FileName);
+        var text = System.Text.Encoding.UTF8.GetString(file.Content);
+        Assert.StartsWith("\uFEFFEmployee code,Employee,PAN", text, StringComparison.Ordinal);
+        Assert.Contains("PAY-1,Pay Test,123456789,555,'=Test Bank,Pay Test,0011223344,", text, StringComparison.Ordinal);
+        var denied = await Assert.ThrowsAsync<PeopleFailure>(() => f.Payroll.ExportRunAsync(f.Staff, run.Run.Id, default));
+        Assert.Equal(403, denied.Status);
+
+        var superAdmin = new MeResponse(Guid.NewGuid(), null, "Super", "super@example.invalid", [], ["users.manage"], f.Hr.Session);
+        var log = await f.Audit.ListAsync(superAdmin, "Payroll", null, null, 1, default);
+        Assert.Equal(["Approved", "Created", "Submitted"], log.Items.Select(item => item.Action).Order().ToArray());
+        Assert.All(log.Items, item => Assert.Equal("Payroll", item.Source));
+        Assert.Equal(403, (await Assert.ThrowsAsync<PeopleFailure>(() => f.Audit.ListAsync(f.Hr, null, null, null, 1, default))).Status);
+        Assert.Equal(400, (await Assert.ThrowsAsync<PeopleFailure>(() => f.Audit.ListAsync(superAdmin, "Nope", null, null, 1, default))).Status);
+        Assert.Empty((await f.Audit.ListAsync(superAdmin, "Payroll", "2001-01-01", "2001-01-02", 1, default)).Items);
+    }
+
+    [SqlServerFact]
+    [Trait("Category", "SqlServer")]
+    public async Task PaymentDetailsAreValidatedSavedAndShownOnlyToHrAndTheEmployee()
+    {
+        var f = await Fixture.CreateAsync();
+        var reader = new MeResponse(Guid.NewGuid(), null, "HR", "hr@example.invalid", [], ["employees.read"], f.Hr.Session);
+        var item = await f.People.GetEmployeeAsync(reader, f.Employee, default);
+        Assert.Null(item.Payment!.PanNumber);
+        EmployeeInput Input(PaymentDetails pay) => new(item.EmployeeCode, item.FirstName, item.LastName, item.WorkEmail, null, item.JoiningDate, null, "Active", item.Version, null, pay);
+        var bad = await Assert.ThrowsAsync<PeopleFailure>(() => f.People.SaveEmployeeAsync(f.Employee, Input(new("12AB", null, null, null, null)), f.Hr.Id, default));
+        Assert.Equal(400, bad.Status);
+        var saved = await f.People.SaveEmployeeAsync(f.Employee, Input(new("123456789", "777", "Nepal Bank", "Pay Test", "00AB12")), f.Hr.Id, default);
+        Assert.Equal(400, (await Assert.ThrowsAsync<PeopleFailure>(() => f.People.SaveEmployeeAsync(f.Employee, Input(new(null, null, null, null, "00AB-12")), f.Hr.Id, default))).Status);
+        Assert.Equal(new PaymentDetails("123456789", "777", "Nepal Bank", "Pay Test", "00AB12"), saved.Payment);
+
+        var self = new MeResponse(f.Staff.Id, f.Employee, "Staff", "staff@example.invalid", [], ["employees.read.own"], f.Hr.Session);
+        Assert.Equal("123456789", (await f.People.GetEmployeeAsync(self, f.Employee, default)).Payment!.PanNumber);
+        var manager = new MeResponse(Guid.NewGuid(), Guid.NewGuid(), "Boss", "boss@example.invalid", [], ["employees.read.team"], f.Hr.Session);
+        await Assert.ThrowsAsync<PeopleFailure>(() => f.People.GetEmployeeAsync(manager, f.Employee, default));
+    }
+
+    [SqlServerFact]
+    [Trait("Category", "SqlServer")]
     public async Task AllLeaveTypesShareOneYearlyPoolThatHrCanChange()
     {
         var f = await Fixture.CreateAsync();
@@ -207,6 +258,8 @@ public sealed class PayrollApprovalTests
         public PayrollService Payroll { get; }
         public TestClock Clock { get; } = new();
         public SimpleLeaveService Leave { get; }
+        public PeopleService People { get; }
+        public AuditService Audit { get; }
 
         private Fixture(string connection)
         {
@@ -223,6 +276,8 @@ public sealed class PayrollApprovalTests
             var scheduling = new SchedulingService(connections, options, TimeProvider.System);
             Payroll = new(connections, options, Clock, scheduling);
             Leave = new(connections, options, TimeProvider.System, scheduling, new LeaveNotificationOutbox(TimeProvider.System));
+            People = new(connections, options, TimeProvider.System);
+            Audit = new(connections, options);
         }
 
         public static async Task<Fixture> CreateAsync()
@@ -277,6 +332,14 @@ public sealed class PayrollApprovalTests
         {
             foreach (var code in codes)
                 await ExecuteAsync("INSERT auth.Roles(Id,OrganizationId,Code,Name) VALUES(NEWID(),@Org,@Code,@Code);", new { Code = code });
+        }
+
+        public Task SqlAsync(string sql) => ExecuteAsync(sql);
+
+        public async Task<int> CountAsync(string sql)
+        {
+            await using var c = new SqlConnection(connection);
+            return await c.ExecuteScalarAsync<int>(sql, new { Org = org });
         }
 
         public async Task RunAsync(string sql)

@@ -7,7 +7,7 @@ using Microsoft.Extensions.Configuration;
 
 if (args.Length != 1 || args[0] is not ("--bootstrap" or "--set-eligibility" or "--set-manager"))
 {
-    Console.Error.WriteLine("Usage: HRMS.Setup --bootstrap | --set-eligibility | --set-manager. Operator-only local development setup.");
+    Console.Error.WriteLine("Usage: HRMS.Setup --bootstrap | --set-eligibility | --set-manager. Operator-only setup. To bootstrap a database other than development, set HRMS_MIGRATION_DATABASE to its exact name.");
     return 2;
 }
 try
@@ -16,8 +16,14 @@ try
     var settings = configuration.GetSection(AuthOptions.SectionName).Get<AuthOptions>();
     var connectionString = configuration.GetConnectionString("Migrations");
     var target = new SqlConnectionStringBuilder(connectionString ?? "");
-    if (target.InitialCatalog != "SparklingGlamHrms_Development" ||
-        !target.DataSource.Equals("DESKTOP-TRTIUPB", StringComparison.OrdinalIgnoreCase) || settings is null || !settings.IsValid())
+    // Creating the first administrator elsewhere (production) needs the database named a second time and the organization id.
+    // Every other operation stays limited to the local development database.
+    var confirmed = args[0] == "--bootstrap" && target.InitialCatalog.Length > 0 &&
+        string.Equals(target.InitialCatalog, configuration["HRMS_MIGRATION_DATABASE"], StringComparison.Ordinal) &&
+        !new[] { "master", "model", "msdb", "tempdb" }.Contains(target.InitialCatalog, StringComparer.OrdinalIgnoreCase);
+    var local = target.InitialCatalog == "SparklingGlamHrms_Development" &&
+        target.DataSource.Equals("DESKTOP-TRTIUPB", StringComparison.OrdinalIgnoreCase) && settings?.IsValid() == true;
+    if (settings is null || settings.OrganizationId == Guid.Empty || !(confirmed || local))
         throw new InvalidOperationException("Local operator configuration is missing or invalid.");
     var email = configuration[args[0] == "--set-manager" ? "HRMS_EMPLOYEE_EMAIL" : "HRMS_BOOTSTRAP_EMAIL"]?.Trim() ?? "";
     var address = new MailAddress(email);

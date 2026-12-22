@@ -4,6 +4,7 @@ using Dapper;
 using HRMS.Api.Features.Authentication;
 using HRMS.Api.Features.People;
 using HRMS.Infrastructure.Payroll;
+using HRMS.Infrastructure.PayslipNotifications;
 using HRMS.Infrastructure.Scheduling;
 using Microsoft.Data.SqlClient;
 
@@ -112,6 +113,7 @@ public sealed partial class PayrollService
                 if (run.Status != "Submitted") throw PeopleFailure.Conflict("Only a submitted payroll run can be approved.");
                 if (run.SubmittedByUserId == me.Id) throw Forbidden("The person who submitted a payroll run cannot approve it.");
                 await c.ExecuteAsync(Cmd("UPDATE payroll.Runs SET Status='Approved',ApprovedByUserId=@User,ApprovedAtUtc=@Now,UpdatedAtUtc=@Now WHERE OrganizationId=@Org AND Id=@Id;", new { Org, Id = id, User = me.Id, Now }, tx, ct));
+                await PayslipEmailOutbox.QueueAsync(c, tx, Org, id, Now, ct);
                 break;
             default:
                 if (run.Status != "Submitted") throw PeopleFailure.Conflict("Only a submitted payroll run can be rejected.");

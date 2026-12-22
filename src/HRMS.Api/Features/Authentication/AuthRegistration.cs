@@ -16,6 +16,12 @@ public static class AuthRegistration
     {
         services.AddOptions<AuthOptions>().Bind(configuration.GetSection(AuthOptions.SectionName))
             .Validate(settings => settings.IsValid(), "Authentication configuration is missing or invalid. Secret values are withheld.").ValidateOnStart();
+        // Configured origins replace the localhost defaults; plain binding would add to them.
+        services.PostConfigure<AuthOptions>(settings =>
+        {
+            var configured = configuration.GetSection($"{AuthOptions.SectionName}:AllowedOrigins").Get<string[]>();
+            if (configured is { Length: > 0 }) settings.AllowedOrigins = configured;
+        });
         services.AddSingleton(TimeProvider.System);
         services.AddSingleton<AuthCrypto>();
         services.AddSingleton<JwtTokens>();

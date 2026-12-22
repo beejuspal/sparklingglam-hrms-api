@@ -17,15 +17,16 @@ if (args.Length != 1 || args[0] != "--apply")
     return 2;
 }
 var connectionString = Environment.GetEnvironmentVariable("ConnectionStrings__Migrations");
-if (!MigrationTarget.IsAllowed(connectionString))
+var confirmedDatabase = Environment.GetEnvironmentVariable("HRMS_MIGRATION_DATABASE");
+if (!MigrationTarget.IsAllowed(connectionString, confirmedDatabase))
 {
-    Console.Error.WriteLine("Migration target missing or unsafe. Configure an approved development/test database; system databases are forbidden.");
+    Console.Error.WriteLine("Migration target missing or unsafe. For any database other than development or test, set HRMS_MIGRATION_DATABASE to its exact name. System databases are forbidden.");
     return 2;
 }
 try
 {
     Console.WriteLine($"Applying migrations to database {new Microsoft.Data.SqlClient.SqlConnectionStringBuilder(connectionString).InitialCatalog}.");
-    var upgrader = MigrationRunner.Build(connectionString!);
+    var upgrader = MigrationRunner.Build(connectionString!, confirmedDatabase);
     var result = upgrader.PerformUpgrade();
     Console.WriteLine(result.Successful ? "Migrations completed successfully." : "Migration failed. Configuration and SQL exception details have been withheld.");
     return result.Successful ? 0 : 1;

@@ -5,9 +5,9 @@ namespace HRMS.DbMigrator;
 
 public static class MigrationRunner
 {
-    public static UpgradeEngine Build(string connectionString)
+    public static UpgradeEngine Build(string connectionString, string? confirmedDatabase = null)
     {
-        if (!MigrationTarget.IsAllowed(connectionString))
+        if (!MigrationTarget.IsAllowed(connectionString, confirmedDatabase))
         {
             throw new ArgumentException("Migration target is not approved.", nameof(connectionString));
         }

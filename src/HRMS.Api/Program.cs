@@ -1,5 +1,6 @@
 using HRMS.Api.Features.Attendance;
 using HRMS.Api.Features.AttendanceCorrections;
+using HRMS.Api.Features.Audit;
 using HRMS.Api.Features.Authentication;
 using HRMS.Api.Features.Calendar;
 using HRMS.Api.Features.EmployeePhotos;
@@ -15,6 +16,7 @@ using HRMS.Infrastructure.Database;
 using HRMS.Infrastructure.LeaveNotifications;
 using HRMS.Infrastructure.Telemetry;
 using Microsoft.AspNetCore.Http.Features;
+using Microsoft.AspNetCore.HttpOverrides;
 using Serilog;
 
 var builder = WebApplication.CreateBuilder(args);
@@ -30,6 +32,19 @@ builder.Services.AddProblemDetails(options => options.CustomizeProblemDetails = 
 });
 builder.Services.AddExceptionHandler<SafeExceptionHandler>();
 builder.Services.AddOpenApi();
+// Behind a TLS-terminating proxy such as Azure App Service, take the client address and scheme from the proxy's headers.
+// Leave this off when clients can reach the app directly, because they could then forge both.
+var trustProxy = builder.Configuration.GetValue<bool>("Proxy:TrustForwardedHeaders");
+if (trustProxy)
+{
+    builder.Services.Configure<ForwardedHeadersOptions>(options =>
+    {
+        options.ForwardedHeaders = ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedProto;
+        options.ForwardLimit = 1;
+        options.KnownIPNetworks.Clear();
+        options.KnownProxies.Clear();
+    });
+}
 builder.Services.AddSingleton<SqlConnectionFactory>();
 builder.Services.AddSingleton<DatabaseReadiness>();
 builder.Services.AddHrmsTelemetry(builder.Configuration, "hrms-api");
@@ -40,11 +55,13 @@ builder.Services.AddSingleton<LeaveNotificationOutbox>();
 builder.Services.AddLeave();
 builder.Services.AddPayroll();
 builder.Services.AddUsers();
+builder.Services.AddAudit();
 builder.Services.AddEmployeePhotos();
 builder.Services.AddBasicAttendance(builder.Configuration);
 builder.Services.AddAttendanceCorrections(builder.Configuration);
 
 var app = builder.Build();
+if (trustProxy) app.UseForwardedHeaders();
 app.UseMiddleware<CorrelationMiddleware>();
 app.UseExceptionHandler();
 app.UseStatusCodePages();
@@ -71,6 +88,9 @@ if (!app.Environment.IsDevelopment())
 {
     app.UseHsts();
 }
+// Serves the built web app when a release package puts it in wwwroot; in development Vite serves it instead.
+var hasWebApp = app.Environment.WebRootFileProvider.GetFileInfo("index.html").Exists;
+if (hasWebApp) app.UseDefaultFiles().UseStaticFiles();
 app.UseCors("BrowserAuth");
 app.UseRateLimiter();
 app.UseAuthentication();
@@ -87,6 +107,8 @@ if (app.Environment.IsDevelopment())
         options.UseRequestInterceptor("(req) => { if (!req.method || req.method === 'GET') return req; return fetch('/api/v1/auth/csrf', { credentials: 'same-origin' }).then((response) => response.json()).then((token) => { req.headers['X-CSRF-TOKEN'] = token.requestToken; if (!req.headers['Idempotency-Key']) req.headers['Idempotency-Key'] = crypto.randomUUID(); return req; }); }");
     });
 }
+// Client-side routes load the web app. API and health paths keep returning their own 404s.
+if (hasWebApp) app.MapFallbackToFile("{*path:regex(^(?!(api|health)(/|$)).*$):nonfile}", "index.html");
 app.MapGetStatus();
 app.MapPasswordlessAuthentication();
 app.MapPeople();
@@ -95,6 +117,7 @@ app.MapCalendarDates();
 app.MapLeave();
 app.MapPayroll();
 app.MapUsers();
+app.MapAudit();
 app.MapEmployeePhotos();
 app.MapBasicAttendance();
 app.MapAttendanceCorrections();

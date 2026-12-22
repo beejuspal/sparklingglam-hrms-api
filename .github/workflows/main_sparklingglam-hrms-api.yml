@@ -1,65 +1,111 @@
-# Docs for the Azure Web Apps Deploy action: https://github.com/Azure/webapps-deploy
-# More GitHub Actions for Azure: https://github.com/Azure/actions
-
-name: Build and deploy ASP.Net Core app to Azure Web App - sparklingglam-hrms-api
+# Builds the API, the web app and the email worker into one package and deploys it to Azure App Service.
+# Runs on every push to main here. After a change in the web repository, start it by hand (Actions, Run workflow).
+# Database migrations are not run here: apply them first, see docs/deployment.md.
+name: Build and deploy to Azure
 
 on:
   push:
-    branches:
-      - 'main'
+    branches: [main]
   workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
 
 jobs:
   build:
     runs-on: windows-latest
-    permissions:
-      contents: read #This is required for actions/checkout
-
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Set up .NET Core
-        uses: actions/setup-dotnet@v4
+      - uses: actions/checkout@v7
         with:
-          dotnet-version: '10.0'
-
-      - name: Build with dotnet
-        run: dotnet build --configuration Release
-
-      - name: dotnet publish
-        run: dotnet publish -c Release -o "${{env.DOTNET_ROOT}}/myapp"
-
-      - name: Upload artifact for deployment job
-        uses: actions/upload-artifact@v4
+          path: api
+      - uses: actions/checkout@v7
         with:
-          name: .net-app
-          path: ${{env.DOTNET_ROOT}}/myapp
+          repository: beejuspal/sparklingglam-hrms-web
+          ref: main
+          path: web
+      - uses: actions/setup-dotnet@v6
+        with:
+          global-json-file: api/global.json
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24.14.1
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Test the API
+        working-directory: api
+        shell: pwsh
+        run: |
+          dotnet restore HRMS.slnx --locked-mode
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet test tests/HRMS.UnitTests --no-restore --configuration Release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet test tests/HRMS.ArchitectureTests --no-restore --configuration Release
+          exit $LASTEXITCODE
+
+      - name: Test the web app
+        working-directory: web
+        shell: pwsh
+        run: |
+          npm ci
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm run test -- --run
+          exit $LASTEXITCODE
+
+      - name: Build the package
+        working-directory: api
+        shell: pwsh
+        run: ./scripts/Publish-AzureAppService.ps1 -WebRepository ../web
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: hrms-appservice
+          path: api/artifacts/hrms-appservice.zip
+          if-no-files-found: error
+          retention-days: 30
 
   deploy:
-    runs-on: windows-latest
     needs: build
+    runs-on: windows-latest
+    timeout-minutes: 15
     permissions:
-      id-token: write #This is required for requesting the JWT
-      contents: read #This is required for actions/checkout
-
+      contents: read
+      id-token: write # Short-lived Azure sign-in; no Azure password is stored.
     steps:
-      - name: Download artifact from build job
-        uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
-          name: .net-app
-      
-      - name: Login to Azure
-        uses: azure/login@v2
+          name: hrms-appservice
+
+      - uses: azure/login@v3
         with:
           client-id: ${{ secrets.AZUREAPPSERVICE_CLIENTID_C6C0D875119F42A4AAB0DC4143036F4D }}
           tenant-id: ${{ secrets.AZUREAPPSERVICE_TENANTID_F9B7083A4728486ABF1BE9B6024A275E }}
           subscription-id: ${{ secrets.AZUREAPPSERVICE_SUBSCRIPTIONID_8603B2438182465C9E1A9757E5B91996 }}
 
-      - name: Deploy to Azure Web App
-        id: deploy-to-webapp
+      - name: Deploy
+        id: deploy
         uses: azure/webapps-deploy@v3
         with:
-          app-name: 'sparklingglam-hrms-api'
-          slot-name: 'Production'
-          package: .
-          
+          app-name: sparklingglam-hrms-api
+          slot-name: Production
+          package: hrms-appservice.zip
+          clean: true
+
+      - name: Check the site and its database connection
+        shell: pwsh
+        env:
+          SITE: ${{ steps.deploy.outputs.webapp-url }}
+        run: |
+          foreach ($attempt in 1..12) {
+            $response = Invoke-WebRequest "$($env:SITE.TrimEnd('/'))/health/ready" -SkipHttpErrorCheck -TimeoutSec 30 -ErrorAction SilentlyContinue
+            if ($response.StatusCode -eq 200) { Write-Host 'The site is ready.'; exit 0 }
+            Write-Host "Attempt ${attempt}: status $($response.StatusCode)"
+            Start-Sleep -Seconds 10
+          }
+          Write-Host '::error::Deployed, but /health/ready does not return 200. Check the App Service settings and the database connection (docs/deployment.md).'
+          exit 1

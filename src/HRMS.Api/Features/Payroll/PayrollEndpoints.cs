@@ -18,6 +18,12 @@ public static class PayrollEndpoints
         group.MapGet("/runs", async (HttpContext c, PayrollService s, CancellationToken ct) => Results.Ok(new { Items = await s.RunsAsync(Me(c), ct) }));
         group.MapPost("/runs", async (PayrollRunCreate input, HttpContext c, PayrollService s, CancellationToken ct) => Results.Ok(await s.CreateRunAsync(Me(c), input, ct)));
         group.MapGet("/runs/{id:guid}", async (Guid id, HttpContext c, PayrollService s, CancellationToken ct) => Results.Ok(await s.RunAsync(Me(c), id, ct)));
+        group.MapGet("/runs/{id:guid}/export", async (Guid id, HttpContext c, PayrollService s, CancellationToken ct) =>
+        {
+            c.Response.Headers.CacheControl = "private, no-store";
+            var file = await s.ExportRunAsync(Me(c), id, ct);
+            return Results.File(file.Content, "text/csv; charset=utf-8", file.FileName);
+        });
         group.MapPost("/runs/{id:guid}/recalculate", async (Guid id, PayrollRunAction input, HttpContext c, PayrollService s, CancellationToken ct) => Results.Ok(await s.RecalculateAsync(Me(c), id, input, ct)));
         group.MapPost("/runs/{id:guid}/employees/{employee:guid}/festival", async (Guid id, Guid employee, FestivalInput input, HttpContext c, PayrollService s, CancellationToken ct) => Results.Ok(await s.SetFestivalAsync(Me(c), id, employee, input, ct)));
         foreach (var (path, action) in new[] { ("submit", "Submit"), ("approve", "Approve"), ("reject", "Reject") })

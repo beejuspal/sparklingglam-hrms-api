@@ -1,0 +1,2 @@
+# CI runs on Windows; keep the LF endings that .editorconfig and dotnet format expect.
+* text=auto eol=lf

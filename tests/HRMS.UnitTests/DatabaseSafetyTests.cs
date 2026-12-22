@@ -25,6 +25,16 @@ public sealed class DatabaseSafetyTests
         Assert.True(MigrationTarget.IsAllowed($"Server=localhost;Database={name};Integrated Security=True"));
     }
 
+    [Theory]
+    [InlineData("Payroll_Production", "Payroll_Production", true)]
+    [InlineData("Payroll_Production", "payroll_production", false)]
+    [InlineData("Payroll_Production", "Other", false)]
+    [InlineData("master", "master", false)]
+    public void MigratorNeedsOtherDatabasesNamedTwice(string database, string confirmed, bool allowed)
+    {
+        Assert.Equal(allowed, MigrationTarget.IsAllowed($"Server=db;Database={database};User Id=migrator;Password=x", confirmed));
+    }
+
     [Fact]
     public async Task UnconfiguredDatabaseReadinessFailsWithoutOpeningConnection()
     {
